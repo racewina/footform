@@ -99,6 +99,7 @@ export async function ensureWebhook() {
       { command: "daily", description: "Show / add / remove saved daily queries" },
       { command: "now", description: "Send the daily list right now" },
       { command: "agent", description: "Research agent: status, or /agent now for a report" },
+      { command: "week", description: "Best 3–5 odds slip for each day to Sunday" },
     ],
   });
   return { ok: Boolean(set), url };

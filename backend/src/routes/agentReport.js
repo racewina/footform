@@ -25,7 +25,7 @@ import express from "express";
 import crypto from "node:crypto";
 import { getCache } from "@vercel/functions";
 import {
-  buildLeagueDay, getFixtureOdds, getTeamEvents, getFixtureInjuryRows, fixturesOnDateCached, formatDate,
+  buildLeagueDay, getFixtureOdds, getTeamEvents, getFixtureInjuryRows, fixturesOnDateCached, formatDate, runAcca,
 } from "./fixtures.js";
 import { fetchHeadToHeadLast, fetchFixtureLineups, fetchFixtureStatuses } from "../services/apifootball.js";
 import { LEAGUES_BY_ID, NO_BET_COUNTRIES, NO_BET_LEAGUES } from "../data/leagues.js";
@@ -504,6 +504,75 @@ export function manualWindow(tz, hours = 0) {
   return { id: `manual:${now}`, kind: hours > 0 ? "window" : "day", startMs: now, endMs: end, label: hours > 0 ? `On-demand report (next ${hours}h)` : "On-demand report (rest of today)" };
 }
 
+// ---- Week picks (/week in the bot) ------------------------------------------------------
+//
+// The best 3.00–5.00 slip for each day from today to Sunday, from the same exact
+// optimiser as the bot's "Build an acca" (runAcca: one leg per match, book odds ≥ 1.20,
+// highest joint model probability, friendlies + no-bet leagues excluded). No Claude —
+// pure FootForm model + bookmaker prices.
+
+const WEEK_LO = 3, WEEK_HI = 5;
+const DOW_NAMES = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+
+function weekDayTokens(tz) {
+  const dow = new Date(`${zoned(Date.now(), tz).ymd}T12:00:00Z`).getUTCDay();
+  const out = ["today"];
+  for (let d = dow + 1; d <= 7 && dow !== 0; d++) out.push(DOW_NAMES[d % 7]);
+  return out;
+}
+
+export async function buildWeekPicks(tz, deadline) {
+  const tokens = weekDayTokens(tz);
+  const days = tokens.map((tok) => ({ tok, r: null, error: null, late: false }));
+  // Two days at a time: the league-day builds share the API rate gate.
+  for (let i = 0; i < days.length; i += 2) {
+    if (Date.now() > deadline) { days.slice(i).forEach((d) => { d.late = true; }); break; }
+    await Promise.all(days.slice(i, i + 2).map(async (d) => {
+      try { d.r = await runAcca(d.tok, { target: WEEK_LO, max: WEEK_HI }, tz); } catch (e) { d.error = e.message; }
+    }));
+  }
+  return days;
+}
+
+function formatWeek(days, tz) {
+  const dayLabel = (r, tok) => {
+    const ymd = r?.dates?.[0];
+    if (!ymd) return tok;
+    return new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "long", month: "short", day: "numeric" }).format(new Date(`${ymd}T12:00:00Z`));
+  };
+  const out = [`📅 <b>FootForm week picks</b> · best ${WEEK_LO.toFixed(2)}–${WEEK_HI.toFixed(2)} slip per day
+<i>Each slip = the combination of that day's priced legs (one per match, book odds ≥ 1.20) with the highest joint model probability whose combined bookmaker odds land in ${WEEK_LO}–${WEEK_HI}. Friendlies and no-bet leagues excluded. Times ${esc(tzAbbr(Date.now(), tz))}.</i>`];
+  for (const d of days) {
+    const head = `<b>${esc(dayLabel(d.r, d.tok))}</b>`;
+    if (d.late) { out.push(`${head}
+⏳ Not built in time — send /week again (it will be faster, the data is warm).`); continue; }
+    if (d.error) { out.push(`${head}
+⚠️ ${esc(d.error.slice(0, 200))}`); continue; }
+    const s = d.r?.slips?.[0];
+    if (!s) {
+      out.push(`${head}
+📭 ${esc(d.r?.note || "No slip found.")}${d.r?.poolSize === 0 ? " (bookmakers usually publish odds 2–4 days ahead — try again closer to the day)" : ""}`);
+      continue;
+    }
+    const legs = s.legs.map((l) => {
+      const ko = l.kickoff ? `${fmtTime(l.kickoff * 1000, tz)}` : "";
+      return `• ${esc(l.selection)} @ <b>${Number(l.bookOdds).toFixed(2)}</b> (${esc(l.bookmaker || "")}) · model ${l.probability}%
+   ${esc(l.home)} v ${esc(l.away)} · ${l.leagueFlag || ""} ${esc(l.league)} · ${esc(ko)}`;
+    }).join("\n");
+    out.push(`${head}
+${legs}
+🧾 <b>Combined odds ${s.combinedBookOdds.toFixed(2)}</b> · model chance ${s.combinedProbability.toFixed(0)}% · ${s.legCount} legs · from ${d.r.poolSize} priced matches`);
+  }
+  out.push("<i>Model probabilities are FootForm's own and are not a proven edge (our value-bet test at book odds lost money). Prices move — check before betting. No bets placed.</i>");
+  const chunks = [];
+  let cur = "";
+  for (const s of out) {
+    if (cur && cur.length + s.length + 2 > LIMIT) { chunks.push(cur); cur = s; } else cur = cur ? `${cur}\n\n${s}` : s;
+  }
+  if (cur) chunks.push(cur);
+  return chunks;
+}
+
 // ---- Route -----------------------------------------------------------------------------
 
 const safeEqual = (a, b) => {
@@ -529,4 +598,20 @@ router.get("/cron/agent-report", async (req, res) => {
   res.json(out);
 });
 
+// On demand from the bot's /week (self-called with CRON_SECRET so it runs in this
+// 800s function). Builds and sends the week's slips to the paired chat.
+router.get("/cron/week-picks", async (req, res) => {
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret) return res.status(503).json({ error: "CRON_SECRET not set" });
+  if (!safeEqual(req.headers.authorization, `Bearer ${cronSecret}`)) return res.status(401).json({ error: "unauthorized" });
+  if (!telegramEnabled()) return res.json({ skipped: "TELEGRAM_BOT_TOKEN not set" });
+  const started = Date.now();
+  const tz = agentTz();
+  const days = await buildWeekPicks(tz, started + 600 * 1000);
+  const chunks = formatWeek(days, tz);
+  const delivery = await deliver(chunks);
+  res.json({ delivery, days: days.map((d) => ({ day: d.tok, slip: d.r?.slips?.[0]?.combinedBookOdds ?? null, pool: d.r?.poolSize ?? null, late: d.late, error: d.error })), ms: Date.now() - started });
+});
+
+export { formatWeek };
 export default router;

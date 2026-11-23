@@ -100,6 +100,20 @@ async function handleAgent(chatId, arg) {
   ].join("\n"));
 }
 
+// /week → the best 3.00–5.00 slip for each day to Sunday (agentReport.js). Built in
+// the agent's 800s function via its endpoint; the report arrives as messages.
+async function handleWeek(chatId) {
+  const host = (process.env.TELEGRAM_WEBHOOK_HOST || process.env.VERCEL_PROJECT_PRODUCTION_URL || "").replace(/^https?:\/\//, "").replace(/\/$/, "");
+  if (!host || !process.env.CRON_SECRET) return sendText(chatId, "Can't build the week: missing host or CRON_SECRET.");
+  await sendText(chatId, "📅 Building the best 3.00–5.00 slip for each day to Sunday — a few minutes on a cold start; it arrives here.");
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), WORK_BUDGET_MS);
+  try {
+    await fetch(`https://${host}/api/cron/week-picks`, { headers: { authorization: `Bearer ${process.env.CRON_SECRET}` }, signal: ctrl.signal });
+  } catch { /* the build continues in its own function; its result is the report */ } finally { clearTimeout(t); }
+  return null;
+}
+
 const isAllowed = (chatId) => allowedChatIds().has(String(chatId));
 
 async function handleMessage(msg) {
@@ -122,6 +136,7 @@ async function handleMessage(msg) {
   if (cmd === "daily") return handleDaily(chatId, arg);
   if (cmd === "now") return runDaily(chatId, { deadline, manual: true });
   if (cmd === "agent") return handleAgent(chatId, arg);
+  if (cmd === "week") return handleWeek(chatId);
   if (cmd === "start" || cmd === "menu" || isMenuIntent(text)) return showMenu(chatId);
   if (cmd) return sendText(chatId, "Unknown command.", { reply_markup: MENU_BTN });
 

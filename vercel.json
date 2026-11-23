@@ -9,6 +9,7 @@
   },
   "rewrites": [
     { "source": "/api/cron/agent-report", "destination": "/api/agent" },
+    { "source": "/api/cron/week-picks", "destination": "/api/agent" },
     { "source": "/api/(.*)", "destination": "/api" },
     { "source": "/leagues", "destination": "/api" },
     { "source": "/league/(.*)", "destination": "/api" },
