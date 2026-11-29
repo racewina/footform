@@ -128,12 +128,17 @@ async function leagueContext(homeId, awayId) {
 // so it works for ANY matchup regardless of when they next play. Cached. Throws an
 // Error with `.status` (404/422) + `.resolved` on the expected failures. Shared by
 // the /analyze route AND the VIP /predict engine (predict.js) so there's one model.
+// home / away: team names, or already-resolved teams ({ id, name, logo }) — the
+// /predict fixture links pass the fixture's own teams so a name can't resolve to a
+// namesake (e.g. a women's or youth side).
 export async function analyzeMatchup(home, away) {
-  const cacheKey = `analyze:${String(home).toLowerCase()}::${String(away).toLowerCase()}`;
+  const keyOf = (t) => (t && typeof t === "object" ? `#${t.id}` : String(t).toLowerCase());
+  const cacheKey = `analyze:${keyOf(home)}::${keyOf(away)}`;
   const cached = cacheGet(cacheKey);
   if (cached) return cached;
 
-  const [homeTeam, awayTeam] = await Promise.all([resolveTeam(home), resolveTeam(away)]);
+  const resolve = (t) => (t && typeof t === "object" && t.id ? t : resolveTeam(t));
+  const [homeTeam, awayTeam] = await Promise.all([resolve(home), resolve(away)]);
   if (!homeTeam || !awayTeam) {
     const e = new Error("Could not resolve one or both teams.");
     e.status = 404; e.resolved = { home: homeTeam?.name || null, away: awayTeam?.name || null };

@@ -346,7 +346,35 @@ export async function fetchFixtureTeams(fixtureId) {
     away: { id: fx.teams?.away?.id ?? null, name: fx.teams?.away?.name ?? null },
     season: fx.league?.season ?? null,
     leagueId: fx.league?.id ?? null,
+    leagueName: fx.league?.name ?? null,
+    kickoff: fx.fixture?.timestamp ?? null,
+    status: mapStatus(fx.fixture?.status?.short),
   };
+}
+
+// Every team in a league season (/teams?league=&season=) — the /predict team search
+// index is built from these.
+export async function fetchLeagueTeams(leagueId, season) {
+  const json = await request(`/teams?league=${leagueId}&season=${season}`);
+  const rows = Array.isArray(json?.response) ? json.response : [];
+  return rows
+    .map((r) => ({ id: r.team?.id, name: r.team?.name, country: r.team?.country || null, logo: r.team?.logo || null, national: Boolean(r.team?.national) }))
+    .filter((t) => t.id && t.name);
+}
+
+// A team's next `n` fixtures, any competition, soonest first.
+export async function fetchTeamNextFixtures(teamId, n = 10) {
+  const json = await request(`/fixtures?team=${teamId}&next=${n}`);
+  const rows = Array.isArray(json?.response) ? json.response : [];
+  return rows.map((fx) => ({
+    id: fx.fixture?.id,
+    kickoff: fx.fixture?.timestamp ?? null,
+    leagueId: fx.league?.id != null ? String(fx.league.id) : null,
+    leagueName: fx.league?.name || null,
+    round: fx.league?.round || null,
+    home: { id: fx.teams?.home?.id ?? null, name: fx.teams?.home?.name ?? null, logo: fx.teams?.home?.logo ?? null },
+    away: { id: fx.teams?.away?.id ?? null, name: fx.teams?.away?.name ?? null, logo: fx.teams?.away?.logo ?? null },
+  })).filter((f) => f.id);
 }
 
 // A team's players for a season, ranked by minutes played FOR THAT TEAM. The

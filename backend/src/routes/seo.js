@@ -7,6 +7,7 @@
 // cache), and they're edge-cached themselves. They link into the live app; they
 // are not the app.
 import { Router } from "express";
+import { waitUntil } from "@vercel/functions";
 import { LEAGUES, LEAGUES_BY_ID } from "../data/leagues.js";
 
 const router = Router();
@@ -83,6 +84,15 @@ h1{font-size:26px;margin:24px 0 6px}
 .grid{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .chip{background:#0c1622;border:1px solid #16222f;border-radius:8px;padding:6px 10px;font-size:14px}
 .foot{color:#6b8299;font-size:12px;margin-top:32px;border-top:1px solid #16222f;padding-top:16px}
+.ac-wrap{position:relative}
+.ac{position:absolute;left:0;right:0;top:100%;margin-top:-10px;z-index:5;background:#0c1622;border:1px solid #23384d;border-radius:10px;max-height:360px;overflow:auto;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+.ac-row{display:flex;align-items:center;gap:10px;padding:9px 12px;color:#e6edf3;border-bottom:1px solid #16222f}
+.ac-row:hover{background:#13202e;text-decoration:none}
+.ac-row img{width:24px;height:24px;object-fit:contain;flex-shrink:0}
+.ac-row small{display:block;color:#6b8299;font-size:12px}
+.ac-msg{padding:10px 12px;color:#9fb3c8;font-size:14px}
+a.m{display:block;color:inherit}
+a.m:hover{border-color:#2ecc71;text-decoration:none}
 </style>
 </head>
 <body>
@@ -91,6 +101,7 @@ h1{font-size:26px;margin:24px 0 6px}
 ${body}
 <p class="foot">Predictions are model estimates, updated continuously and may change up to ~30 minutes before kickoff. Estimates only — not betting advice.</p>
 </div>
+<script>document.querySelectorAll("time[data-ts]").forEach(function(e){e.textContent=new Date(+e.dataset.ts*1000).toLocaleString(undefined,{weekday:"short",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})})</script>
 </body>
 </html>`;
 }
@@ -331,12 +342,33 @@ router.post("/predict/unlock", (req, res) => {
   res.status(401).type("html").send(unlockPage(req, { next, error: "Incorrect code." }));
 });
 
+// Search box: type 3+ letters of a team for a pick-list (→ that team's fixtures), or a
+// whole fixture ("Arsenal vs Chelsea") and press Predict.
 function searchForm(q = "") {
-  return `<form action="/predict" method="get" style="display:flex;gap:8px;margin:16px 0;flex-wrap:wrap">
-<input name="q" value="${esc(q)}" placeholder="e.g. Arsenal vs Chelsea" aria-label="Fixture"
+  return `<div class="ac-wrap">
+<form action="/predict" method="get" style="display:flex;gap:8px;margin:16px 0;flex-wrap:wrap">
+<input id="ff-q" name="q" value="${esc(q)}" autocomplete="off" placeholder="Type a team (3+ letters) or Arsenal vs Chelsea" aria-label="Team or fixture"
  style="flex:1;min-width:220px;background:#0c1622;border:1px solid #16222f;color:#e6edf3;border-radius:8px;padding:11px 13px;font-size:15px" />
 <button style="background:#2ecc71;color:#04121f;font-weight:700;border:none;border-radius:8px;padding:11px 20px;font-size:15px;cursor:pointer">Predict →</button>
-</form>`;
+</form>
+<div id="ff-ac" class="ac" hidden></div>
+</div>
+<script>(function(){
+var i=document.getElementById("ff-q"),box=document.getElementById("ff-ac"),t,seq=0;
+var h=function(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})};
+i.addEventListener("input",function(){
+  clearTimeout(t);var v=i.value.trim();
+  if(v.length<3||/\s(vs?\.?|-)\s/i.test(v)){box.hidden=true;return}
+  t=setTimeout(function(){
+    var my=++seq;box.hidden=false;box.innerHTML='<div class="ac-msg">Searching…</div>';
+    fetch("/api/predict/teams?q="+encodeURIComponent(v),{credentials:"same-origin"}).then(function(r){return r.json()}).then(function(d){
+      if(my!==seq)return;
+      box.innerHTML=d.teams&&d.teams.length?d.teams.map(function(x){return '<a class="ac-row" href="'+h(x.url)+'">'+(x.logo?'<img src="'+h(x.logo)+'" alt="" loading="lazy">':"")+"<span><b>"+h(x.name)+"</b><small>"+h(x.league||x.country||"")+"</small></span></a>"}).join(""):'<div class="ac-msg">No team found for “'+h(v)+'”</div>';
+    }).catch(function(){if(my===seq)box.innerHTML='<div class="ac-msg">Search failed — try again</div>'});
+  },220);
+});
+document.addEventListener("click",function(e){if(!box.contains(e.target)&&e.target!==i)box.hidden=true});
+})();</script>`;
 }
 
 // Split "Arsenal vs Chelsea" / "Arsenal v Chelsea" / "Arsenal - Chelsea".
@@ -352,12 +384,20 @@ router.get("/predict", async (req, res) => {
   if (q) {
     const { home, away } = parseFixtureQuery(q);
     if (home && away) return res.redirect(302, `/predict/${slugify(home)}-vs-${slugify(away)}`);
+    // Just a team name → its fixtures (best match).
+    if (q.length >= 3) {
+      const r = await fetch(`${base}/api/predict/teams?q=${encodeURIComponent(q)}`, { headers: { "x-odds-pass": TOOLS_PASS } }).catch(() => null);
+      const best = r?.ok ? (await r.json().catch(() => ({}))).teams?.[0] : null;
+      if (best?.url) return res.redirect(302, best.url);
+    }
     return res.type("html").send(page({
       base, title: `Match prediction | ${SITE}`, description: "Enter a fixture to get the VIP model's most likely betting events.",
       canonical: `${base}/predict`,
       body: `<h1>⚡ Match prediction</h1>${searchForm(q)}<p class="sub">Couldn't read that — enter a fixture like <b>Arsenal vs Chelsea</b>.</p>`,
     }));
   }
+  // Build the team index in the background so the first type-ahead is instant.
+  waitUntil(fetch(`${base}/api/predict/teams?q=warm`, { headers: { "x-odds-pass": TOOLS_PASS } }).catch(() => {}));
   res.set("Cache-Control", "public, s-maxage=86400, stale-while-revalidate=604800");
   res.type("html").send(page({
     base,
@@ -365,7 +405,7 @@ router.get("/predict", async (req, res) => {
     description: `Enter any football fixture and get the VIP model's most likely betting events — win, goals, both teams to score and more — ranked by confidence with bookmaker odds.`,
     canonical: `${base}/predict`,
     body: `<h1>⚡ Match prediction</h1>
-<p class="sub">Type a fixture and get the VIP model's most likely betting events, ranked by confidence with bookmaker odds.</p>
+<p class="sub">Type 3+ letters of a team and pick it to see its upcoming fixtures — or type a whole fixture — and get the VIP model's most likely betting events, ranked by confidence with bookmaker odds.</p>
 ${searchForm()}
 <div class="grid">
 <a class="chip" href="/predict?q=${encodeURIComponent("Arsenal vs Chelsea")}">Arsenal vs Chelsea</a>
@@ -375,11 +415,53 @@ ${searchForm()}
   }));
 });
 
+// A team's upcoming fixtures: /predict/team/<id>-<name>. Each fixture links to its
+// prediction page (/predict/<home>-vs-<away>-<fixtureId>).
+router.get("/predict/team/:slug", async (req, res) => {
+  const base = baseUrl(req);
+  if (!toolsAuthed(req)) return res.type("html").send(unlockPage(req, { next: req.originalUrl }));
+  const id = Number((req.params.slug.match(/^(\d+)/) || [])[1]);
+  const fail = (msg, code = 404) => res.status(code).type("html").send(page({
+    base, title: `Team fixtures | ${SITE}`, description: msg, canonical: `${base}/predict`,
+    body: `<p style="color:#6b8299;font-size:13px"><a href="/predict">← New search</a></p><h1>Team fixtures</h1>${searchForm()}<p class="sub">${esc(msg)}</p>`,
+  }));
+  if (!id) return fail("Pick a team from the search.");
+  let data;
+  try {
+    const r = await fetch(`${base}/api/predict/team/${id}`, { headers: { "x-odds-pass": TOOLS_PASS } });
+    data = await r.json().catch(() => ({}));
+    if (!r.ok) return fail(data.error || "Couldn't load this team's fixtures.", r.status === 500 ? 500 : 404);
+  } catch {
+    return fail("Couldn't load this team's fixtures right now — try again shortly.", 502);
+  }
+  const name = data.team?.name || "Team";
+  const rows = (data.fixtures || []).map((f) => {
+    const when = f.kickoff ? `<time data-ts="${f.kickoff}">${esc(new Date(f.kickoff * 1000).toUTCString().slice(0, 22))} UTC</time>` : "Kickoff TBC";
+    const inner = `<div class="t">${esc(f.home.name)} vs ${esc(f.away.name)}</div>
+<div class="p">${when} · ${esc(f.league.flag || "")} ${esc(f.league.name || "")}${f.round ? ` · ${esc(f.round)}` : ""}${f.covered ? ' · <b style="color:#2ecc71">Prediction →</b>' : " · not a competition FootForm predicts"}</div>`;
+    return f.covered ? `<a class="m" href="${esc(f.url)}">${inner}</a>` : `<div class="m" style="opacity:.6">${inner}</div>`;
+  }).join("");
+  res.type("html").send(page({
+    base,
+    title: `${name} — upcoming fixtures & predictions | ${SITE}`,
+    description: `${name}'s next fixtures — pick one for the VIP model's most likely betting events with bookmaker odds.`,
+    canonical: `${base}${req.path}`,
+    body: `<p style="color:#6b8299;font-size:13px"><a href="/predict">← New search</a></p>
+<h1>${data.team?.logo ? `<img src="${esc(data.team.logo)}" alt="" style="width:34px;height:34px;object-fit:contain;vertical-align:-7px;margin-right:8px">` : ""}${esc(name)}</h1>
+<p class="sub">Upcoming fixtures — tap one to see the prediction.</p>
+${searchForm()}
+${rows || "<p class='sub'>No upcoming fixtures scheduled for this team.</p>"}`,
+  }));
+});
+
 router.get("/predict/:slug", async (req, res) => {
   const base = baseUrl(req);
   if (!toolsAuthed(req)) return res.type("html").send(unlockPage(req, { next: req.originalUrl }));
+  // "<home>-vs-<away>" (team names → next meeting) or "<home>-vs-<away>-<fixtureId>"
+  // (a fixture picked from a team's list — exact, no name lookup).
+  const fixtureId = Number((req.params.slug.match(/-(\d+)$/) || [])[1]) || 0;
   const { home, away } = (() => {
-    const p = req.params.slug.split("-vs-");
+    const p = req.params.slug.replace(/-\d+$/, "").split("-vs-");
     return { home: (p[0] || "").replace(/-/g, " ").trim(), away: (p[1] || "").replace(/-/g, " ").trim() };
   })();
   const backForm = (q) => searchForm(q);
@@ -387,11 +469,12 @@ router.get("/predict/:slug", async (req, res) => {
     base, title: `Match prediction | ${SITE}`, description: msg, canonical: `${base}/predict`,
     body: `<h1>Match prediction</h1>${backForm(home && away ? `${home} vs ${away}` : "")}<p class="sub">${esc(msg)}</p><p><a href="/predict">Try another fixture →</a></p>`,
   }));
-  if (!home || !away) return fail("Enter a fixture like 'Arsenal vs Chelsea'.");
+  if (!fixtureId && (!home || !away)) return fail("Enter a fixture like 'Arsenal vs Chelsea'.");
 
   let data;
   try {
-    const r = await fetch(`${base}/api/predict?home=${encodeURIComponent(home)}&away=${encodeURIComponent(away)}&tz=UTC`, {
+    const q = fixtureId ? `fixture=${fixtureId}` : `home=${encodeURIComponent(home)}&away=${encodeURIComponent(away)}`;
+    const r = await fetch(`${base}/api/predict?${q}&tz=UTC`, {
       headers: { "x-odds-pass": TOOLS_PASS },
     });
     data = await r.json().catch(() => ({}));
@@ -403,7 +486,7 @@ router.get("/predict/:slug", async (req, res) => {
   const { match, events = [], recommended, analysisPath, vip } = data;
   const h = esc(match.home), a = esc(match.away);
   const ko = match.kickoff
-    ? new Date(match.kickoff * 1000).toLocaleString("en-GB", { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) + " UTC"
+    ? `<time data-ts="${match.kickoff}">${esc(new Date(match.kickoff * 1000).toLocaleString("en-GB", { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }))} UTC</time>`
     : "Kickoff TBC";
 
   const odds = (e) => (e.bookOdds ? ` · book <b>@${e.bookOdds.toFixed(2)}</b>${e.bookmaker ? ` (${esc(e.bookmaker)})` : ""}` : "");
@@ -412,14 +495,14 @@ router.get("/predict/:slug", async (req, res) => {
 <div class="p"><b>${e.probability}%</b> confidence${odds(e)} · ${esc(e.market)}</div>
 </div>`;
 
-  const canonical = `${base}/predict/${slugify(match.home)}-vs-${slugify(match.away)}`;
+  const canonical = fixtureId ? `${base}${req.path}` : `${base}/predict/${slugify(match.home)}-vs-${slugify(match.away)}`;
   const topLine = recommended
     ? `${recommended.selection} — ${recommended.probability}%${recommended.bookOdds ? ` @${recommended.bookOdds.toFixed(2)}` : ""}`
     : "see the ranked events";
 
   const body = `<p style="color:#6b8299;font-size:13px"><a href="/predict">← New prediction</a></p>
 <h1>${h} vs ${a}</h1>
-<p class="sub">${esc(match.leagueFlag)} ${esc(match.league)} · ${esc(ko)}${vip ? "" : " · below the VIP confidence floor — showing the model's read"}</p>
+<p class="sub">${esc(match.leagueFlag)} ${esc(match.league)} · ${ko}${vip ? "" : " · below the VIP confidence floor — showing the model's read"}</p>
 ${searchForm(`${match.home} vs ${match.away}`)}
 <h2 style="font-size:16px;margin:20px 0 6px">Most likely events</h2>
 ${events.length ? events.map((e, i) => evRow(e, i === 0)).join("") : "<p class='sub'>No qualifying events for this fixture right now.</p>"}

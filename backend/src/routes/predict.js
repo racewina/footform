@@ -8,11 +8,15 @@
 // so it works even for fixtures weeks out; the real bookmaker odds come from the
 // resolved fixture id.
 import { Router } from "express";
-import { fetchTeamByName, fetchHeadToHead, fetchFixtureOdds } from "../services/apifootball.js";
+import {
+  fetchTeamByName, fetchHeadToHead, fetchFixtureOdds, fetchFixtureTeams, fetchLeagueSeason, fetchLeagueTeams, fetchTeamNextFixtures,
+} from "../services/apifootball.js";
+import { cacheGet, cacheSet } from "../services/cache.js";
+import { CUP_RX } from "../services/chatbot.js";
 import { analyzeMatchup } from "./analyze.js";
 import { buildVipSlips, goalWinCandidates } from "../services/vipbet.js";
 import { bestBookOddsForLeg } from "../services/valuebets.js";
-import { LEAGUES_BY_ID } from "../data/leagues.js";
+import { LEAGUES, LEAGUES_BY_ID } from "../data/leagues.js";
 import { leagueSlug, matchSlug, slugify } from "./seo.js";
 
 const router = Router();
@@ -58,15 +62,128 @@ function vipEvents(fx, league) {
   return { legs, vip: false };
 }
 
+// ---- Team search + a team's fixtures (the /predict type-ahead flow) ---------------
+
+// Every team in the leagues we cover (national teams included), built once a day from
+// /teams?league=&season= — ~110 calls, so it's cached and shared by every search.
+// Pseudo-countries of competitions that mix countries (UEFA, CONMEBOL, AFC, World Cup…).
+const MULTI_COUNTRY = new Set(["Europe", "South America", "Asia", "International", "World", "North America", "Central America"]);
+const fold = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+let indexBuild = null;
+async function getTeamIndex() {
+  const hit = cacheGet("predict:team-index");
+  if (hit) return hit;
+  indexBuild ||= (async () => {
+    const leagues = LEAGUES.filter((l) => !l.friendly);
+    const teams = {};
+    let failed = 0, cursor = 0;
+    const worker = async () => {
+      while (cursor < leagues.length) {
+        const l = leagues[cursor++];
+        try {
+          const season = (await fetchLeagueSeason(l.id))?.seasons?.[0]?.id;
+          if (!season) continue;
+          for (const t of await fetchLeagueTeams(l.id, season)) {
+            const e = (teams[t.id] ||= { id: t.id, name: t.name, logo: t.logo, country: t.country, national: t.national, leagues: [], tier: 9 });
+            // A cup says nothing about a club's level (non-league sides play the FA
+            // Cup), so only leagues set the tier and lead the label.
+            const cup = CUP_RX.test(l.name);
+            if (!e.leagues.includes(l.name)) e.leagues.push(l.name);
+            // Label = the club's own domestic league (lowest tier), not a cup or a
+            // continental competition; national teams keep their competition.
+            const domestic = !cup && !MULTI_COUNTRY.has(l.country);
+            if (domestic && (l.tier ?? 1) < (e.homeTier ?? 99)) { e.home = l.name; e.homeTier = l.tier ?? 1; }
+            if (!cup) e.tier = Math.min(e.tier, l.tier ?? 1);
+          }
+        } catch { failed++; }
+      }
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
+    const out = { builtAt: Date.now(), failed, teams: Object.values(teams).map((t) => ({ ...t, key: fold(t.name) })) };
+    cacheSet("predict:team-index", out, failed ? 10 * 60 : 24 * 3600);
+    return out;
+  })().finally(() => { indexBuild = null; });
+  return indexBuild;
+}
+
+export const teamPath = (t) => `/predict/team/${t.id}-${slugify(t.name)}`;
+export const fixturePath = (f) => `/predict/${slugify(f.home.name)}-vs-${slugify(f.away.name)}-${f.id}`;
+
+// GET /api/predict/teams?q=ars → up to 15 teams whose name matches (3+ letters):
+// name starts with it first, then a word in the name, then anywhere; top tiers first.
+router.get("/predict/teams", async (req, res) => {
+  if (!toolsAuthed(req)) return res.status(401).json({ error: "This tool is private." });
+  const q = fold(req.query.q).replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+  if (q.length < 3) return res.json({ q, teams: [] });
+  try {
+    const idx = await getTeamIndex();
+    const rank = (t) => (t.key.startsWith(q) ? 0 : t.key.split(/[^a-z0-9]+/).some((w) => w.startsWith(q)) ? 1 : t.key.includes(q) ? 2 : -1);
+    const teams = idx.teams
+      .map((t) => ({ t, r: rank(t) }))
+      .filter((x) => x.r >= 0)
+      .sort((a, b) => a.r - b.r || a.t.tier - b.t.tier || a.t.name.localeCompare(b.t.name))
+      .slice(0, 15)
+      .map(({ t }) => ({ id: t.id, name: t.name, logo: t.logo, country: t.country, league: t.home || t.leagues[0], url: teamPath(t) }));
+    res.json({ q, teams, indexed: idx.teams.length });
+  } catch (err) {
+    console.error(`[predict/teams] ${err.message}`);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/predict/team/:id → the team + its next 10 fixtures, each with its
+// prediction link (covered = the competition is one FootForm predicts).
+router.get("/predict/team/:id", async (req, res) => {
+  if (!toolsAuthed(req)) return res.status(401).json({ error: "This tool is private." });
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "bad team id" });
+  try {
+    const key = `predict:team-next:${id}`;
+    let out = cacheGet(key);
+    if (!out) {
+      const fixtures = await fetchTeamNextFixtures(id, 10);
+      const me = fixtures.map((f) => (f.home.id === id ? f.home : f.away.id === id ? f.away : null)).find(Boolean)
+        || (await getTeamIndex().catch(() => null))?.teams.find((t) => t.id === id) || { id, name: null };
+      out = {
+        team: { id, name: me.name, logo: me.logo || null },
+        fixtures: fixtures.map((f) => {
+          const lg = f.leagueId && LEAGUES_BY_ID[f.leagueId];
+          return { ...f, covered: Boolean(lg), league: lg ? { name: lg.name, flag: lg.flag } : { name: f.leagueName, flag: "" }, url: fixturePath(f) };
+        }),
+      };
+      cacheSet(key, out, 30 * 60);
+    }
+    res.json(out);
+  } catch (err) {
+    console.error(`[predict/team] ${err.message}`);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/predict?fixture=ID (a fixture picked from a team's list) or
+// ?home=&away= (team names → their next meeting).
 router.get("/predict", async (req, res) => {
   if (!toolsAuthed(req)) return res.status(401).json({ error: "This tool is private." });
+  const fixtureId = Number(req.query.fixture) || 0;
   const home = String(req.query.home || "").trim();
   const away = String(req.query.away || "").trim();
-  if (!home || !away) {
-    return res.status(400).json({ error: "home and away query params are required (team names)." });
+  if (!fixtureId && (!home || !away)) {
+    return res.status(400).json({ error: "fixture, or home and away query params, are required." });
   }
 
   try {
+    if (fixtureId) {
+      const ft = await fetchFixtureTeams(fixtureId);
+      if (!ft?.home?.id || !ft?.away?.id) return res.status(404).json({ error: "Fixture not found." });
+      const league = ft.leagueId != null && LEAGUES_BY_ID[String(ft.leagueId)];
+      if (!league) {
+        return res.status(422).json({ error: `${ft.leagueName || "This competition"} isn't one FootForm predicts yet.`, fixture: { league: ft.leagueName, kickoff: ft.kickoff } });
+      }
+      const h2h = { fixtureId, startTimestamp: ft.kickoff, leagueId: String(ft.leagueId), leagueName: ft.leagueName, home: ft.home.name, away: ft.away.name };
+      return res.json(await predictionFor(h2h, league, ft.home, ft.away));
+    }
+
+
     const [homeTeam, awayTeam] = await Promise.all([
       fetchTeamByName(home).catch(() => null),
       fetchTeamByName(away).catch(() => null),
@@ -93,46 +210,7 @@ router.get("/predict", async (req, res) => {
       });
     }
 
-    // Prediction for the real fixture orientation (home advantage on the true home
-    // side). analyzeMatchup is window-independent, so far-out fixtures still work.
-    const result = await analyzeMatchup(h2h.home, h2h.away);
-    const fx = toFixture(result, h2h);
-
-    const { legs, vip } = vipEvents(fx, league);
-    const odds = await fetchFixtureOdds(h2h.fixtureId).catch(() => null);
-    const winnerSide = fx.prediction.markets.winner;
-
-    const events = legs
-      .map((l) => {
-        const priced = odds?.best
-          ? bestBookOddsForLeg(odds.best, { marketKey: l.marketKey, selection: l.selection }, winnerSide)
-          : null;
-        return {
-          market: l.market, selection: l.selection,
-          probability: l.probability,
-          bookOdds: priced ? priced.odds : null,
-          bookmaker: priced ? priced.book : null,
-        };
-      })
-      .sort((a, b) => b.probability - a.probability);
-
-    const slug = `${slugify(fx.homeTeam.name)}-vs-${slugify(fx.awayTeam.name)}`;
-    res.set("Cache-Control", "public, s-maxage=600, stale-while-revalidate=86400");
-    res.json({
-      match: {
-        home: fx.homeTeam.name, away: fx.awayTeam.name,
-        homeLogo: fx.homeTeam.logo, awayLogo: fx.awayTeam.logo,
-        league: league.name, leagueFlag: league.flag, leagueId: league.id,
-        kickoff: fx.startTimestamp,
-      },
-      vip,
-      recommended: events[0] || null,
-      events,
-      slug,
-      sharePath: `/predict/${slug}`,
-      analysisPath: `/league/${leagueSlug(league)}/${matchSlug(fx)}`,
-      note: "Model estimates — not betting advice.",
-    });
+    res.json(await predictionFor(h2h, league, h2h.home, h2h.away));
   } catch (err) {
     if (err.status === 422) {
       return res.status(422).json({ error: err.message, resolved: err.resolved });
@@ -141,5 +219,48 @@ router.get("/predict", async (req, res) => {
     res.status(err.status || 500).json({ error: err.message });
   }
 });
+
+// The VIP read for one fixture. home/away = names or resolved teams ({ id, name, logo }).
+async function predictionFor(h2h, league, home, away) {
+  // Prediction for the real fixture orientation (home advantage on the true home
+  // side). analyzeMatchup is window-independent, so far-out fixtures still work.
+  const result = await analyzeMatchup(home, away);
+  const fx = toFixture(result, h2h);
+
+  const { legs, vip } = vipEvents(fx, league);
+  const odds = await fetchFixtureOdds(h2h.fixtureId).catch(() => null);
+  const winnerSide = fx.prediction.markets.winner;
+
+  const events = legs
+    .map((l) => {
+      const priced = odds?.best
+        ? bestBookOddsForLeg(odds.best, { marketKey: l.marketKey, selection: l.selection }, winnerSide)
+        : null;
+      return {
+        market: l.market, selection: l.selection,
+        probability: l.probability,
+        bookOdds: priced ? priced.odds : null,
+        bookmaker: priced ? priced.book : null,
+      };
+    })
+    .sort((a, b) => b.probability - a.probability);
+
+  const slug = `${slugify(fx.homeTeam.name)}-vs-${slugify(fx.awayTeam.name)}`;
+  return {
+    match: {
+      home: fx.homeTeam.name, away: fx.awayTeam.name,
+      homeLogo: fx.homeTeam.logo, awayLogo: fx.awayTeam.logo,
+      league: league.name, leagueFlag: league.flag, leagueId: league.id,
+      kickoff: fx.startTimestamp,
+    },
+    vip,
+    recommended: events[0] || null,
+    events,
+    slug,
+    sharePath: `/predict/${slug}`,
+    analysisPath: `/league/${leagueSlug(league)}/${matchSlug(fx)}`,
+    note: "Model estimates — not betting advice.",
+  };
+}
 
 export default router;
