@@ -13,6 +13,7 @@ import {
 } from "../services/apifootball.js";
 import { cacheGet, cacheSet } from "../services/cache.js";
 import { CUP_RX } from "../services/chatbot.js";
+import { getCache } from "@vercel/functions";
 import { analyzeMatchup } from "./analyze.js";
 import { buildVipSlips, goalWinCandidates } from "../services/vipbet.js";
 import { bestBookOddsForLeg } from "../services/valuebets.js";
@@ -70,10 +71,18 @@ function vipEvents(fx, league) {
 const MULTI_COUNTRY = new Set(["Europe", "South America", "Asia", "International", "World", "North America", "Central America"]);
 const fold = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 let indexBuild = null;
+// Shared across serverless instances (Vercel runtime cache), so a fresh instance reads
+// the day's index instead of spending ~2 min of API calls rebuilding it.
+const sharedCache = () => getCache({ namespace: "predict" });
 async function getTeamIndex() {
   const hit = cacheGet("predict:team-index");
   if (hit) return hit;
   indexBuild ||= (async () => {
+    const shared = await sharedCache().get("team-index").catch(() => null);
+    if (shared?.teams?.length) {
+      cacheSet("predict:team-index", shared, 6 * 3600);
+      return shared;
+    }
     const leagues = LEAGUES.filter((l) => !l.friendly);
     const teams = {};
     const addLeague = async (l) => {
@@ -110,6 +119,7 @@ async function getTeamIndex() {
     }
     const out = { builtAt: Date.now(), failed, teams: Object.values(teams).map((t) => ({ ...t, key: fold(t.name) })) };
     cacheSet("predict:team-index", out, failed ? 10 * 60 : 24 * 3600);
+    if (!failed) await sharedCache().set("team-index", out, { ttl: 24 * 3600 }).catch((e) => console.error(`[predict] shared index: ${e.message}`));
     return out;
   })().finally(() => { indexBuild = null; });
   return indexBuild;
