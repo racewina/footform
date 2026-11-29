@@ -76,29 +76,38 @@ async function getTeamIndex() {
   indexBuild ||= (async () => {
     const leagues = LEAGUES.filter((l) => !l.friendly);
     const teams = {};
-    let failed = 0, cursor = 0;
+    const addLeague = async (l) => {
+      const season = (await fetchLeagueSeason(l.id))?.seasons?.[0]?.id;
+      if (!season) return;
+      for (const t of await fetchLeagueTeams(l.id, season)) {
+        const e = (teams[t.id] ||= { id: t.id, name: t.name, logo: t.logo, country: t.country, national: t.national, leagues: [], tier: 9 });
+        // A cup says nothing about a club's level (non-league sides play the FA
+        // Cup), so only leagues set the tier and lead the label.
+        const cup = CUP_RX.test(l.name);
+        if (!e.leagues.includes(l.name)) e.leagues.push(l.name);
+        // Label = the club's own domestic league (lowest tier), not a cup or a
+        // continental competition; national teams keep their competition.
+        const domestic = !cup && !MULTI_COUNTRY.has(l.country);
+        if (domestic && (l.tier ?? 1) < (e.homeTier ?? 99)) { e.home = l.name; e.homeTier = l.tier ?? 1; }
+        if (!cup) e.tier = Math.min(e.tier, l.tier ?? 1);
+      }
+    };
+    // Gentle on the shared 450/min API cap (3 at a time), with one retry pass for
+    // leagues that were rate-limited — a cold build otherwise drops whole leagues.
+    let cursor = 0;
+    const retry = [];
     const worker = async () => {
       while (cursor < leagues.length) {
         const l = leagues[cursor++];
-        try {
-          const season = (await fetchLeagueSeason(l.id))?.seasons?.[0]?.id;
-          if (!season) continue;
-          for (const t of await fetchLeagueTeams(l.id, season)) {
-            const e = (teams[t.id] ||= { id: t.id, name: t.name, logo: t.logo, country: t.country, national: t.national, leagues: [], tier: 9 });
-            // A cup says nothing about a club's level (non-league sides play the FA
-            // Cup), so only leagues set the tier and lead the label.
-            const cup = CUP_RX.test(l.name);
-            if (!e.leagues.includes(l.name)) e.leagues.push(l.name);
-            // Label = the club's own domestic league (lowest tier), not a cup or a
-            // continental competition; national teams keep their competition.
-            const domestic = !cup && !MULTI_COUNTRY.has(l.country);
-            if (domestic && (l.tier ?? 1) < (e.homeTier ?? 99)) { e.home = l.name; e.homeTier = l.tier ?? 1; }
-            if (!cup) e.tier = Math.min(e.tier, l.tier ?? 1);
-          }
-        } catch { failed++; }
+        try { await addLeague(l); } catch { retry.push(l); }
       }
     };
-    await Promise.all(Array.from({ length: 6 }, worker));
+    await Promise.all(Array.from({ length: 3 }, worker));
+    let failed = 0;
+    if (retry.length) {
+      await new Promise((r) => setTimeout(r, 4000));
+      for (const l of retry) { try { await addLeague(l); } catch { failed++; } }
+    }
     const out = { builtAt: Date.now(), failed, teams: Object.values(teams).map((t) => ({ ...t, key: fold(t.name) })) };
     cacheSet("predict:team-index", out, failed ? 10 * 60 : 24 * 3600);
     return out;
