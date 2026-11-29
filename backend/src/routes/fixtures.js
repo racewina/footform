@@ -1352,6 +1352,9 @@ router.get("/euro-domestic", async (req, res) => {
 // scored in 85%+ of games, won 60%+, won 55%+ at home, won 45%+ away (min 8 games,
 // 3 home + 3 away). "Elite" = 90 / 65 / 60 / 55. Ranked by 30% win + 25% scoring +
 // 22.5% home win + 22.5% away win, discounted for small samples (P / (P + 3)).
+// 🔥 In form (added 2026-11-29): the same four bars on a team's LAST 8 league games
+// (at least 3 home + 3 away among them), so a side on a strong run shows up before its
+// season numbers catch up. Season standouts that are also in form get the 🔥 too.
 // Rebuilt from the cached season events at most every 6h.
 const STANDOUT_BARS = { scored: 85, win: 60, home: 55, away: 45 };
 const ELITE_BARS = { scored: 90, win: 65, home: 60, away: 55 };
@@ -1380,7 +1383,7 @@ async function getStandoutTeams() {
         const res = gf > ga ? "W" : gf === ga ? "D" : "L";
         r.P++; r[res]++; r.GF += gf; r.GA += ga; if (gf > 0) r.scored++;
         if (home) { r.hP++; if (res === "W") r.hW++; } else { r.aP++; if (res === "W") r.aW++; }
-        r.last.push([e.startTimestamp, res]);
+        r.last.push([e.startTimestamp, res, gf, home]);
       }
     }
   };
@@ -1413,6 +1416,25 @@ async function getStandoutTeams() {
   // Every team's season line (not just standouts), so a card can show the opponent's
   // numbers too. Plain object keyed by team id (cache-safe); a team in two of our
   // leagues keeps the one with more games.
+  // Last-8 line: { W, D, L, scoredPct, homeWin, awayWin, form, clears, score } or null
+  // (fewer than 8 games, or under 3 home / 3 away among them).
+  const HOT_N = 8;
+  const hotLine = (r) => {
+    const g = r.last.slice().sort((x, y) => x[0] - y[0]).slice(-HOT_N);
+    if (g.length < HOT_N) return null;
+    const hm = g.filter((x) => x[3]), aw = g.filter((x) => !x[3]);
+    if (hm.length < 3 || aw.length < 3) return null;
+    const n = (arr, res) => arr.filter((x) => x[1] === res).length;
+    const o = {
+      W: n(g, "W"), D: n(g, "D"), L: n(g, "L"), win: pct(n(g, "W"), g.length),
+      scoredPct: pct(g.filter((x) => x[2] > 0).length, g.length),
+      homeWin: pct(n(hm, "W"), hm.length), awayWin: pct(n(aw, "W"), aw.length),
+      form: g.map((x) => x[1]).join(""),
+    };
+    o.clears = clears(o, STANDOUT_BARS);
+    o.score = +(100 * (0.3 * (o.W / g.length) + 0.25 * (g.filter((x) => x[2] > 0).length / g.length) + 0.225 * (n(hm, "W") / hm.length) + 0.225 * (n(aw, "W") / aw.length))).toFixed(2);
+    return o;
+  };
   const allStats = {};
   for (const r of teams.values()) {
     if (r.P < 3 || (allStats[r.id] && allStats[r.id].P >= r.P)) continue;
@@ -1420,6 +1442,7 @@ async function getStandoutTeams() {
       P: r.P, W: r.W, D: r.D, L: r.L, league: r.league,
       win: pct(r.W, r.P), scoredPct: pct(r.scored, r.P), homeWin: pct(r.hW, r.hP), awayWin: pct(r.aW, r.aP),
       form: r.last.slice().sort((x, y) => x[0] - y[0]).slice(-6).map((x) => x[1]).join(""),
+      hot: hotLine(r),
     };
   }
   const list = [...teams.values()]
@@ -1435,16 +1458,26 @@ async function getStandoutTeams() {
       const raw = 0.3 * (r.W / r.P) + 0.25 * (r.scored / r.P) + 0.225 * (r.hW / r.hP) + 0.225 * (r.aW / r.aP);
       o.score = +(100 * raw * (r.P / (r.P + 3))).toFixed(2);
       o.elite = clears(o, ELITE_BARS);
+      o.hot = hotLine(r);
       return o;
     })
     .filter((o) => clears(o, STANDOUT_BARS))
     .sort((x, y) => y.score - x.score)
     .map((o, i) => ({ ...o, rank: i + 1 }));
+  // 🔥 In form: clear the bars on their last 8 but not (yet) on the season.
+  const standoutIds = new Set(list.map((t) => t.id));
+  const inForm = [...teams.values()]
+    .filter((r) => !standoutIds.has(r.id))
+    .map((r) => ({ r, hot: hotLine(r) }))
+    .filter((x) => x.hot?.clears)
+    .sort((a, b) => b.hot.score - a.hot.score)
+    .map(({ r, hot }, i) => ({ id: r.id, name: r.name, leagueId: r.leagueId, league: r.league, country: r.country, flag: r.flag, hotRank: i + 1, hot }));
+  for (const t of inForm) if (allStats[t.id]?.hot) allStats[t.id].hot.rank = t.hotRank;
   // A league that failed to load (cold-start rate limiting) would silently drop its
   // standouts, so an incomplete list is only held briefly and flagged — the route
   // reports it as partial and the client's poll triggers a rebuild (the leagues that
   // did load come straight from cache).
-  const out = { builtAt: Date.now(), leagues: leagues.length, failed, complete: failed === 0, teams: list, allStats };
+  const out = { builtAt: Date.now(), leagues: leagues.length, failed, complete: failed === 0, teams: list, inForm, allStats };
   if (list.length) cacheSet(cacheKey, out, failed ? 2 * 60 : TTL.TEAM_FORM);
   return out;
 }
@@ -1455,7 +1488,7 @@ function seasonTagger(st) {
   const byTeam = new Map(st.teams.map((t) => [t.id, t]));
   return (id) => {
     const t = byTeam.get(id);
-    if (t) return { rank: t.rank, elite: t.elite, P: t.P, W: t.W, D: t.D, L: t.L, win: t.win, scoredPct: t.scoredPct, homeWin: t.homeWin, awayWin: t.awayWin, form: t.form, league: t.league };
+    if (t) return { rank: t.rank, elite: t.elite, P: t.P, W: t.W, D: t.D, L: t.L, win: t.win, scoredPct: t.scoredPct, homeWin: t.homeWin, awayWin: t.awayWin, form: t.form, league: t.league, hot: t.hot };
     const o = st.allStats?.[id];
     return o ? { rank: null, elite: false, ...o } : null;
   };
@@ -1478,7 +1511,7 @@ router.get("/standouts", async (req, res) => {
 
   try {
     const st = await getStandoutTeams();
-    const byTeam = new Map(st.teams.map((t) => [t.id, t]));
+    const byTeam = new Map([...st.teams, ...(st.inForm || [])].map((t) => [t.id, t]));
     const utc = [shiftN(from, -1), ...windowDates, shiftN(to, 1)];
     const all = (await Promise.all(utc.map((d) => fixturesOnDateCached(d).catch(() => [])))).flat();
     const nowSec = Math.floor(Date.now() / 1000);
@@ -1499,7 +1532,7 @@ router.get("/standouts", async (req, res) => {
     const pending = built.pending + st.failed;
     const partial = pending > 0;
     const result = {
-      date: from, from, to, days, standouts: st.teams.length, leaguesScanned: st.leagues,
+      date: from, from, to, days, standouts: st.teams.length, inForm: (st.inForm || []).length, leaguesScanned: st.leagues,
       bars: { standout: STANDOUT_BARS, elite: ELITE_BARS }, totalMatches, leagues, partial, pending,
     };
     if (!partial) cacheSet(cacheKey, result, TTL.FIXTURES);

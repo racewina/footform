@@ -245,7 +245,7 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
   // paged STANDOUT_WINDOW days at a time (Next › / ‹ Prev), starting today.
   const isStandouts = leagueId === "standouts";
   const [winOffset, setWinOffset] = useState(0); // windows ahead of today
-  const [eliteOnly, setEliteOnly] = useState(false);
+  const [standoutFilter, setStandoutFilter] = useState("all"); // "all" | "elite" | "hot"
   const winStart = (() => { const d = startOfToday(); d.setDate(d.getDate() + winOffset * STANDOUT_WINDOW); return d; })();
   const winEnd = (() => { const d = new Date(winStart); d.setDate(d.getDate() + STANDOUT_WINDOW - 1); return d; })();
   const winStr = ymd(winStart);
@@ -362,7 +362,9 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
     : hourLabel(h);
   const euroComps = (fx) => ["home", "away"].flatMap((sd) => [fx.euro?.[sd]?.prev?.comp, fx.euro?.[sd]?.next?.comp]);
   const passComp = (fx) => (!isEuroDom || compFilter === "all" || euroComps(fx).includes(compFilter))
-    && (!isStandouts || !eliteOnly || fx.standout?.home?.elite || fx.standout?.away?.elite);
+    && (!isStandouts || standoutFilter === "all"
+      || (standoutFilter === "elite" && (fx.standout?.home?.elite || fx.standout?.away?.elite))
+      || (standoutFilter === "hot" && (fx.standout?.home?.hot?.clears || fx.standout?.away?.hot?.clears)));
   const hourBuckets = isTodayView
     ? [...new Set(groups.flatMap((g) => g.fixtures.map(kickoffHour)).filter((h) => h != null))].sort((a, b) => a - b)
     : [];
@@ -490,7 +492,7 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
               {isEuroDom
                 ? "League matches of clubs with a Champions, Europa or Conference League game within a week"
                 : data?.standouts != null
-                ? `Fixtures for the season's ${data.standouts} standout teams across ${data.leaguesScanned} leagues`
+                ? `Fixtures for the season's ${data.standouts} standout teams${data.inForm ? ` + ${data.inForm} in form` : ""} across ${data.leaguesScanned} leagues`
                 : "Fixtures for the season's standout teams across all leagues"}
             </span>
           </div>
@@ -632,17 +634,24 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
       {!showLoading && !isError && totalFixtures > 0 && isStandouts && (
         <div className="ff-continentbar" style={styles.continentBar}>
           <button
-            style={{ ...styles.contChip, ...(!eliteOnly ? styles.contChipActive : {}) }}
-            onClick={() => { setEliteOnly(false); setLeagueFilter([]); }}
+            style={{ ...styles.contChip, ...(standoutFilter === "all" ? styles.contChipActive : {}) }}
+            onClick={() => { setStandoutFilter("all"); setLeagueFilter([]); }}
           >
-            All standouts
+            All
           </button>
           <button
             title="Scored in 90%+ of league games, won 65%+, 60%+ at home, 55%+ away"
-            style={{ ...styles.contChip, ...(eliteOnly ? styles.contChipActive : {}) }}
-            onClick={() => { setEliteOnly(true); setLeagueFilter([]); }}
+            style={{ ...styles.contChip, ...(standoutFilter === "elite" ? styles.contChipActive : {}) }}
+            onClick={() => { setStandoutFilter("elite"); setLeagueFilter([]); }}
           >
             ★ Elite only
+          </button>
+          <button
+            title="Clear the standout bars on their last 8 league games"
+            style={{ ...styles.contChip, ...(standoutFilter === "hot" ? styles.contChipActive : {}) }}
+            onClick={() => { setStandoutFilter("hot"); setLeagueFilter([]); }}
+          >
+            🔥 In form
           </button>
         </div>
       )}
@@ -742,8 +751,9 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
                 {" "}Standout teams clear all four bars in their league games this season: scored in
                 {" "}{data.bars.standout.scored}%+ of games, won {data.bars.standout.win}%+, won {data.bars.standout.home}%+ at
                 home and {data.bars.standout.away}%+ away (min 8 games). ★ Elite: {data.bars.elite.scored} / {data.bars.elite.win} /
-                {" "}{data.bars.elite.home} / {data.bars.elite.away}. #rank = season ranking. Shows all their fixtures in the
-                window, cups and Europe included.
+                {" "}{data.bars.elite.home} / {data.bars.elite.away}. #rank = season ranking. 🔥 In form = the same four bars on
+                {" "}their last 8 league games (3+ home and 3+ away among them) — sides on a strong run before their season
+                {" "}numbers catch up. Shows all their fixtures in the window, cups and Europe included.
               </>
             )}
             {isEuroDom && data?.teams != null && (
@@ -902,9 +912,10 @@ function FixtureCard({ fixture, league, season, highlight, showLeague, live, foc
             // Both sides get their season line; only standouts carry the #rank badge.
             const t = fixture.standout?.[side];
             if (!t) return null;
+            const h = t.hot?.clears ? t.hot : null; // 🔥 in form on the last 8
             return (
-              <span key={side} style={{ ...styles.euroTag, ...(t.rank ? {} : styles.tagMuted) }} title={`${team?.name}${t.rank ? ` (standout #${t.rank})` : ""}: ${t.league} ${t.W}-${t.D}-${t.L}, scored in ${t.scoredPct}% of games, won ${t.homeWin}% at home and ${t.awayWin}% away. Last 6: ${t.form}`}>
-                {t.rank ? <b style={styles.euroTagComp}>{t.elite ? "★" : ""}#{t.rank}</b> : null} {team?.shortName || team?.name}: {t.W}-{t.D}-{t.L} · scored {t.scoredPct}% · H {t.homeWin}% · A {t.awayWin}%
+              <span key={side} style={{ ...styles.euroTag, ...(t.rank || h ? {} : styles.tagMuted) }} title={`${team?.name}${t.rank ? ` (standout #${t.rank})` : ""}: ${t.league} ${t.W}-${t.D}-${t.L}, scored in ${t.scoredPct}% of games, won ${t.homeWin}% at home and ${t.awayWin}% away. Last 6: ${t.form}${h ? `. In form — last 8: ${h.W}-${h.D}-${h.L} (${h.form}), scored in ${h.scoredPct}%, won ${h.homeWin}% at home and ${h.awayWin}% away` : ""}`}>
+                {t.rank ? <b style={styles.euroTagComp}>{t.elite ? "★" : ""}#{t.rank}</b> : null}{h ? <b style={styles.euroTagComp}>🔥</b> : null} {team?.shortName || team?.name}: {t.W}-{t.D}-{t.L} · scored {t.scoredPct}% · H {t.homeWin}% · A {t.awayWin}%{h ? ` · last 8 ${h.W}-${h.D}-${h.L}` : ""}
               </span>
             );
           })}
