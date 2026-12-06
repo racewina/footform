@@ -653,6 +653,8 @@ export async function fetchFixturesByDate(date) {
       awayId: fx.teams?.away?.id ?? null,
       home: fx.teams?.home?.name ?? null,
       away: fx.teams?.away?.name ?? null,
+      homeScore: fx.goals?.home ?? null,
+      awayScore: fx.goals?.away ?? null,
     }))
     .filter((x) => x.id && x.leagueId);
 }

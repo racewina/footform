@@ -15,7 +15,7 @@
 // A store failure must never break a request: every path here swallows errors and
 // behaves like a miss.
 
-import { getCache } from "@vercel/functions";
+import { getCache, waitUntil } from "@vercel/functions";
 import { cacheGet, cacheSet } from "./cache.js";
 
 const REST_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || "";
@@ -111,4 +111,79 @@ export async function claimOnce(key, ttlSeconds) {
   if (await loadSnapshot(key)) return false;
   await saveSnapshot(key, { at: Date.now() }, ttlSeconds);
   return true;
+}
+
+// ---- Stale-while-revalidate ------------------------------------------------------
+// The FotMob pattern: a visitor should read something that's already built, never
+// wait for a build. swrGet returns the stored build (memory → shared store) and,
+// when it's getting old, refreshes it in the BACKGROUND (waitUntil) so the next
+// visitor gets the newer one. Only a missing build — or, for strict callers, one
+// older than `limitMs` — is built while the caller waits. Concurrent builds of the
+// same key in one instance share a single promise.
+//
+// opts:
+//   build()        → the value (null/undefined = nothing to store)
+//   limitMs        → max age a STRICT caller accepts (number, or fn(value) → number)
+//   refreshAfterMs → age past which an allowStale read triggers a background refresh
+//                    (default: limitMs)
+//   allowStale     → serve anything still stored (up to keepS) and refresh behind it
+//   keepS / memS   → shared-store / memory lifetimes (seconds)
+//   save(value)    → false to skip storing a value (e.g. a partial slate)
+const inflight = new Map();
+const ageOf = (v) => (v && v.savedAt ? Date.now() - v.savedAt : Infinity);
+const limitOf = (opts, v) => (typeof opts.limitMs === "function" ? opts.limitMs(v) : opts.limitMs);
+
+function swrBuild(key, opts) {
+  if (inflight.has(key)) return inflight.get(key);
+  const p = (async () => {
+    const v = await opts.build();
+    if (v && typeof v === "object" && (!opts.save || opts.save(v))) {
+      v.savedAt = Date.now();
+      cacheSet(key, v, opts.memS);
+      saveSnapshot(key, v, opts.keepS).catch(() => {});
+    }
+    return v;
+  })().finally(() => inflight.delete(key));
+  inflight.set(key, p);
+  return p;
+}
+
+function refreshInBackground(key, opts) {
+  if (inflight.has(key)) return;
+  const p = swrBuild(key, opts).catch((e) => console.warn(`[swr] refresh ${key}: ${e.message}`));
+  try { waitUntil(p); } catch { /* not on Vercel — the promise still runs */ }
+}
+
+async function readStored(key, memS) {
+  let v = cacheGet(key);
+  if (!v) {
+    v = await loadSnapshot(key);
+    if (v) cacheSet(key, v, memS);
+  }
+  return v || null;
+}
+
+// Usable stored value for this caller, scheduling a refresh when due; else null.
+function usable(key, v, opts) {
+  if (!v) return null;
+  const age = ageOf(v);
+  const limit = limitOf(opts, v);
+  const maxAge = opts.allowStale ? Math.max(limit, opts.keepS * 1000) : limit;
+  if (age > maxAge) return null;
+  const refreshAt = opts.allowStale ? Math.min(opts.refreshAfterMs ?? limit, limit) : limit;
+  if (age > refreshAt) refreshInBackground(key, opts);
+  return v;
+}
+
+export async function swrGet(key, opts) {
+  const v = usable(key, await readStored(key, opts.memS), opts);
+  return v || swrBuild(key, opts);
+}
+
+// Like swrGet but never builds while the caller waits: the stored value (stale ok,
+// refreshed behind it) or null — kicking off a background build when missing.
+export async function swrPeek(key, opts) {
+  const v = usable(key, await readStored(key, opts.memS), { ...opts, allowStale: true });
+  if (!v) refreshInBackground(key, opts);
+  return v;
 }

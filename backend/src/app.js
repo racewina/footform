@@ -92,7 +92,7 @@ app.use("/api", (req, res, next) => {
 //
 // Runs AFTER the Cache-Control wrapper above so hits still get the right headers,
 // The store is Vercel's Runtime Cache (services/snapshot.js), so it survives deploys.
-const SNAPSHOT_PATHS = new Set(["/today", "/counts"]);
+const SNAPSHOT_PATHS = new Set(["/counts"]); // /today has its own stale-while-revalidate (routes/fixtures.js)
 const SNAPSHOT_TTL = 60 * 60; // 1h — the hourly warm cron rebuilds it from the league-day snapshots
 app.use("/api", async (req, res, next) => {
   if (req.method !== "GET" || !SNAPSHOT_PATHS.has(req.path)) return next();

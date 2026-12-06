@@ -1,4 +1,5 @@
 import express from "express";
+import { waitUntil } from "@vercel/functions";
 import { cacheGet, cacheSet, TTL } from "../services/cache.js";
 import {
   fetchLeagueSeason,
@@ -37,7 +38,7 @@ import { settleSlips, settleSingles, dayProfit } from "../services/roi.js";
 import { buildValueBets, bestBookOddsForLeg } from "../services/valuebets.js";
 import { oddsCandidates, bestInRange, oddsRangeLadder, filterByMarket } from "../services/oddsGenerator.js";
 import { buildEloModel } from "../services/elo.js";
-import { loadSnapshot, saveSnapshot, sharedGet, sharedSet } from "../services/snapshot.js";
+import { sharedGet, sharedSet, swrGet } from "../services/snapshot.js";
 import { LEAGUES, LEAGUES_BY_ID, NO_BET_COUNTRIES, NO_BET_LEAGUES, continentFor } from "../data/leagues.js";
 import { parseQuery, CHAT_MARKETS, TOP_EUROPE_IDS, CONTINENT_OF_SCOPE, CUP_RX, normText } from "../services/chatbot.js";
 import { EUROPE_TOP5_IDS, EUROPE_OTHER_IDS } from "../data/botLeagues.js";
@@ -482,46 +483,34 @@ function formatDate(d, tz) {
 // missing, so a heavy day CONVERGES across a couple of quick reloads. TTL matches
 // the aggregate snapshot (live scores are overlaid client-side, so a few hours
 // of prediction staleness is fine).
-const LEAGUE_DAY_SNAP_TTL = 2 * 60 * 60; // the hourly warm cron refreshes expired leagues
 const leagueDaySnapKey = (leagueId, date, tz) => `snap:leagueday:${leagueId}:${date}:${tz || "server"}`;
 
-// A league-day from the in-memory cache or the persisted store WITHOUT building
-// it (no upstream calls, so it can't stall). Used past the /today build budget so
-// a response can still include leagues an earlier request already finished,
-// without ever starting another cold rebuild. Null when neither has it yet.
-async function peekLeagueDay(leagueId, targetDate, tz) {
-  if (!LEAGUES_BY_ID[leagueId]) return null;
-  const cacheKey = `fixtures:${leagueId}:${targetDate}:${tz || "server"}`;
-  const mem = cacheGet(cacheKey);
-  if (mem) return { ...mem, fromCache: true };
-  const snap = await loadSnapshot(leagueDaySnapKey(leagueId, targetDate, tz)).catch(() => null);
-  if (snap) {
-    cacheSet(cacheKey, snap, TTL.FIXTURES);
-    return { ...snap, fromSnapshot: true };
-  }
-  return null;
-}
+// League-day caching (services/snapshot.js swrGet): strict callers (bet slates,
+// tools) accept a build up to 2h old — the same as before — while the visitor-facing
+// lists (Today, Standouts, Europe → Domestic) take ANY stored build instantly and
+// refresh it in the background once it's 30 min old (today) / 2h (other days).
+// Builds are kept 36h so there's almost always something to show.
+const leagueDayOpts = (leagueId, targetDate, tz, allowStale) => ({
+  build: () => computeLeagueDay(leagueId, targetDate, tz),
+  limitMs: 2 * 3600 * 1000,
+  refreshAfterMs: targetDate === formatDate(new Date(), tz) ? 30 * 60 * 1000 : 2 * 3600 * 1000,
+  allowStale,
+  keepS: 36 * 3600,
+  memS: TTL.FIXTURES,
+  save: (v) => v.season != null, // a failed season lookup must not be stored as an empty day
+});
 
 // Build one league's fixtures (with form-based predictions) for a single day.
-// Shared by /fixtures/:leagueId and the cross-league /today aggregation, with
-// a per-league-per-day cache so /today reuses anything already fetched.
-async function buildLeagueDay(leagueId, targetDate, tz) {
+// Shared by /fixtures/:leagueId and the cross-league views. `allowStale` = serve a
+// stored build of any age and refresh it in the background (visitor-facing lists).
+async function buildLeagueDay(leagueId, targetDate, tz, { allowStale = false } = {}) {
+  if (!LEAGUES_BY_ID[leagueId]) return null;
+  const v = await swrGet(leagueDaySnapKey(leagueId, targetDate, tz), leagueDayOpts(leagueId, targetDate, tz, allowStale));
+  return v ? { ...v, fromCache: !!v.savedAt } : v;
+}
+
+async function computeLeagueDay(leagueId, targetDate, tz) {
   const league = LEAGUES_BY_ID[leagueId];
-  if (!league) return null;
-
-  const cacheKey = `fixtures:${leagueId}:${targetDate}:${tz || "server"}`;
-  const cached = cacheGet(cacheKey);
-  if (cached) return { ...cached, fromCache: true };
-
-  // Survive cold starts: a league already built (by an earlier request or the
-  // warm cron) is read back from the persisted store instead of rebuilt. No-ops
-  // instantly when the store isn't configured.
-  const snap = await loadSnapshot(leagueDaySnapKey(leagueId, targetDate, tz)).catch(() => null);
-  if (snap) {
-    cacheSet(cacheKey, snap, TTL.FIXTURES);
-    return { ...snap, fromSnapshot: true };
-  }
-
   const season = await getCurrentSeason(leagueId);
   if (!season) return { league, date: targetDate, season: null, fixtures: [], fromCache: false };
 
@@ -600,25 +589,33 @@ async function buildLeagueDay(leagueId, targetDate, tz) {
     if (oddsMap[fx.id]) fx.prediction = blendPrediction(fx.prediction, oddsMap[fx.id], marketWeightFor(leagueId));
   }
 
-  const result = { league, date: targetDate, season: season.name, fixtures };
-  cacheSet(cacheKey, result, TTL.FIXTURES);
-  // Persist so the next cold request skips this league's rebuild. Fire-and-forget
-  // — a store failure must never fail the build.
-  saveSnapshot(leagueDaySnapKey(leagueId, targetDate, tz), result, LEAGUE_DAY_SNAP_TTL).catch(() => {});
-  return { ...result, fromCache: false };
+  return { league, date: targetDate, season: season.name, fixtures };
 }
 
 // Build one league's FINISHED matches for a day, each graded: the model's
 // prediction (rebuilt from pre-kickoff form) vs the real result. Shared by
 // /results/:leagueId and the cross-league /results aggregation.
+// Graded results go final once the day is over: a build saved 4h+ after the day
+// ended never needs redoing; anything earlier (today, or a late game still running
+// past midnight) is redone after 20 min.
+const resultsOpts = (targetDate, tz, build, allowStale = false) => ({
+  build,
+  limitMs: (v) => (v?.savedAt && formatDate(new Date(v.savedAt - 4 * 3600 * 1000), tz) > targetDate ? Infinity : 20 * 60 * 1000),
+  refreshAfterMs: 10 * 60 * 1000,
+  allowStale,
+  keepS: 8 * 24 * 3600,
+  memS: TTL.FIXTURES,
+});
+
 async function buildLeagueResults(leagueId, targetDate, tz) {
+  if (!LEAGUES_BY_ID[leagueId]) return null;
+  const v = await swrGet(`results:${leagueId}:${targetDate}:${tz || "server"}`,
+    { ...resultsOpts(targetDate, tz, () => computeLeagueResults(leagueId, targetDate, tz)), save: (r) => r.season != null });
+  return v ? { ...v, fromCache: !!v.savedAt } : v;
+}
+
+async function computeLeagueResults(leagueId, targetDate, tz) {
   const league = LEAGUES_BY_ID[leagueId];
-  if (!league) return null;
-
-  const cacheKey = `results:${leagueId}:${targetDate}:${tz || "server"}`;
-  const cached = await sharedGet(cacheKey, TTL.FIXTURES);
-  if (cached) return { ...cached, fromCache: true };
-
   const season = await getCurrentSeason(leagueId);
   if (!season) return { league, date: targetDate, season: null, matches: [], accuracy: null, fromCache: false };
 
@@ -677,9 +674,7 @@ async function buildLeagueResults(leagueId, targetDate, tz) {
   const graded = matches.filter((m) => m.grade).map((m) => m.grade);
   const accuracy = graded.length ? summarizeAccuracy(graded) : null;
 
-  const result = { league, date: targetDate, season: season.name, matches, accuracy };
-  sharedSet(cacheKey, result, resultsTtl(targetDate, tz));
-  return { ...result, fromCache: false };
+  return { league, date: targetDate, season: season.name, matches, accuracy };
 }
 
 // One league's fixtures for ANY date in a single { league, season, fixtures }
@@ -687,9 +682,9 @@ async function buildLeagueResults(leagueId, targetDate, tz) {
 // the results engine (leak-free pre-kickoff predictions + grading) mapped into
 // the same fixture shape, so the matchday UI can browse backwards through
 // history and show how each call actually landed.
-async function buildLeagueDayAny(leagueId, targetDate, tz) {
+async function buildLeagueDayAny(leagueId, targetDate, tz, opts) {
   const today = formatDate(new Date(), tz);
-  if (targetDate >= today) return buildLeagueDay(leagueId, targetDate, tz);
+  if (targetDate >= today) return buildLeagueDay(leagueId, targetDate, tz, opts);
 
   return resultsAsDay(await buildLeagueResults(leagueId, targetDate, tz), targetDate);
 }
@@ -1048,144 +1043,156 @@ router.get("/results/:leagueId", async (req, res) => {
 router.get("/results", async (req, res) => {
   const tz = req.query.tz;
   const targetDate = req.query.date || formatDate(new Date(), tz);
-
-  const cacheKey = `results-all:${targetDate}:${tz || "server"}`;
-  const cached = await sharedGet(cacheKey, TTL.FIXTURES);
-  if (cached) return res.json({ ...cached, fromCache: true });
-
   try {
-    const ids = await activeLeagueIds(targetDate, tz);
-    const groups = await Promise.all(
-      ids.map((id) =>
-        buildLeagueResults(id, targetDate, tz).catch((e) => {
-          console.error(`[results-all] ${id}: ${e.message}`);
-          return null;
-        })
-      )
-    );
-
-    const leagues = groups
-      .filter((g) => g && g.matches && g.matches.length)
-      .map((g) => ({ league: g.league, season: g.season, matches: g.matches, accuracy: g.accuracy }))
-      .sort((a, b) => b.matches.length - a.matches.length);
-
-    const allGrades = leagues.flatMap((g) => g.matches.filter((m) => m.grade).map((m) => m.grade));
-    const totalMatches = leagues.reduce((n, g) => n + g.matches.length, 0);
-    const accuracy = allGrades.length ? summarizeAccuracy(allGrades) : null;
-
-    const result = { date: targetDate, totalMatches, accuracy, leagues };
-    sharedSet(cacheKey, result, resultsTtl(targetDate, tz));
-    res.json({ ...result, fromCache: false });
+    // Served from the stored build (refreshed in the background as games finish).
+    const result = await swrGet(`results-all:${targetDate}:${tz || "server"}`,
+      resultsOpts(targetDate, tz, () => computeResultsAll(targetDate, tz), true));
+    res.json(result);
   } catch (err) {
     console.error(`[results-all] ${err.message}`);
     res.status(500).json({ error: err.message });
   }
 });
 
+async function computeResultsAll(targetDate, tz) {
+  const ids = await activeLeagueIds(targetDate, tz);
+  const groups = await Promise.all(
+    ids.map((id) =>
+      buildLeagueResults(id, targetDate, tz).catch((e) => {
+        console.error(`[results-all] ${id}: ${e.message}`);
+        return null;
+      })
+    )
+  );
+  const leagues = groups
+    .filter((g) => g && g.matches && g.matches.length)
+    .map((g) => ({ league: g.league, season: g.season, matches: g.matches, accuracy: g.accuracy }))
+    .sort((a, b) => b.matches.length - a.matches.length);
+  const allGrades = leagues.flatMap((g) => g.matches.filter((m) => m.grade).map((m) => m.grade));
+  const totalMatches = leagues.reduce((n, g) => n + g.matches.length, 0);
+  const accuracy = allGrades.length ? summarizeAccuracy(allGrades) : null;
+  return { date: targetDate, totalMatches, accuracy, leagues };
+}
+
 // Cross-league "today" view: every league's fixtures for one day, grouped by
 // league and ordered by match count. Per-league failures are skipped so one
 // bad upstream doesn't sink the whole page.
+// Visitor-facing lists answer within this budget; whatever isn't built yet is sent
+// as a plain fixture (teams, kickoff, score — from the one cheap fixtures-by-date
+// call) marked predictionPending, and keeps building in the background. The client
+// polls while `partial` and the predictions fill in.
+const LIST_FAST_MS = Number(process.env.LIST_FAST_MS || 3500);
+
+const bareFixture = (f) => ({
+  id: f.id,
+  homeTeam: { id: f.homeId, name: f.home, logo: f.homeId ? `https://media.api-sports.io/football/teams/${f.homeId}.png` : null },
+  awayTeam: { id: f.awayId, name: f.away, logo: f.awayId ? `https://media.api-sports.io/football/teams/${f.awayId}.png` : null },
+  startTimestamp: f.startTimestamp,
+  status: f.status,
+  homeScore: f.homeScore ?? null,
+  awayScore: f.awayScore ?? null,
+  prediction: null,
+  predictionPending: true,
+});
+
+// Run `jobs` through `fn` four at a time; resolve with what finished inside
+// `budgetMs`, leaving the rest running in the background (waitUntil).
+async function runWithinBudget(jobs, fn, budgetMs) {
+  const done = new Map(), failed = new Set();
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < jobs.length) {
+      const j = jobs[cursor++];
+      try { const v = await fn(j); if (v) done.set(j, v); else failed.add(j); }
+      catch (e) { console.error(`[list] ${j}: ${e.message}`); failed.add(j); }
+    }
+  };
+  const all = Promise.all(Array.from({ length: Math.min(4, jobs.length || 1) }, worker));
+  let timer;
+  const finished = await Promise.race([all.then(() => true), new Promise((r) => { timer = setTimeout(() => r(false), budgetMs); })]);
+  clearTimeout(timer);
+  if (!finished) { try { waitUntil(all); } catch { /* local: keeps running anyway */ } }
+  return { done: new Map(done), failed: new Set(failed) };
+}
+
+// Cross-league "today" view: every league's fixtures for one day. Served from the
+// stored slate (refreshed in the background every 10 min); a day never built
+// before answers in seconds with the plain fixture list and fills in predictions.
 router.get("/today", async (req, res) => {
   const tz = req.query.tz;
   const targetDate = req.query.date || formatDate(new Date(), tz);
-
-  const cacheKey = `today:${targetDate}:${tz || "server"}`;
-  const cached = cacheGet(cacheKey);
-  if (cached) return res.json({ ...cached, fromCache: true });
-
   try {
-    // Cold cross-league builds are dominated by the per-league season/Elo setup,
-    // so building the many leagues with NO match on this day is pure waste. One
-    // cheap fixtures-by-date pass (the same call /counts uses) tells us which
-    // leagues actually play, so we build only those. Falls back to ALL leagues if
-    // the probe fails, so a transient API blip can never blank the day.
-    const shiftYmd = (ymd, days) => {
-      const [y, mo, d] = ymd.split("-").map(Number);
-      const dt = new Date(Date.UTC(y, mo - 1, d));
-      dt.setUTCDate(dt.getUTCDate() + days);
-      return dt.toISOString().slice(0, 10);
-    };
-    const utcDates = [shiftYmd(targetDate, -1), targetDate, shiftYmd(targetDate, 1)];
-    const probes = await Promise.all(
-      utcDates.map((d) => fetchFixturesByDate(d).then((r) => ({ ok: true, r })).catch(() => ({ ok: false, r: [] })))
-    );
-    // Use the active-league filter as long as a probe succeeded — they're cheap
-    // first-calls that essentially always do. Only if ALL probes fail do we fall
-    // back to building every league, and that all-league build is exactly what
-    // would exceed the function timeout, so we avoid it whenever we can.
-    let leaguesToBuild = LEAGUES;
-    if (probes.some((pr) => pr.ok)) {
-      const active = new Set();
-      for (const f of probes.flatMap((pr) => pr.r)) {
-        const id = String(f.leagueId);
-        if (!LEAGUES_BY_ID[id] || !f.startTimestamp) continue;
-        if (formatDate(new Date(f.startTimestamp * 1000), tz) === targetDate || f.status === "inprogress") {
-          active.add(id);
-        }
-      }
-      // Biggest slates first, so a budget-limited build spends its time on the
-      // leagues most likely to matter and any partial slate leads with them.
-      const countByLeague = new Map();
-      for (const f of probes.flatMap((pr) => pr.r)) {
-        const id = String(f.leagueId);
-        if (active.has(id) && f.startTimestamp) countByLeague.set(id, (countByLeague.get(id) || 0) + 1);
-      }
-      leaguesToBuild = LEAGUES.filter((l) => active.has(String(l.id)))
-        .sort((a, b) => (countByLeague.get(String(b.id)) || 0) - (countByLeague.get(String(a.id)) || 0));
-    }
-
-    // Progressive, time-budgeted build. On the busiest days the full cross-league
-    // build overruns the function limit; rather than time out and return nothing,
-    // build within a budget and return whatever's ready. Each league persists as
-    // it lands (buildLeagueDay saves to the store), so leagues not reached this
-    // time are served instantly once a follow-up request builds them — the day
-    // fills in across a reload or two instead of hanging. Anything still missing
-    // is reported as `pending` so the client can auto-refetch until complete.
-    const BUILD_BUDGET_MS = Number(process.env.TODAY_BUILD_BUDGET_MS || 45000);
-    const CONCURRENCY = 4;
-    const deadline = Date.now() + BUILD_BUDGET_MS;
-    const groups = [];
-    let pending = 0;
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < leaguesToBuild.length) {
-        const l = leaguesToBuild[cursor++];
-        try {
-          // Within budget: build (or load) the league. Past it: only take the
-          // league if it's already cached/persisted — never start a cold rebuild.
-          const g = Date.now() < deadline
-            ? await buildLeagueDayAny(l.id, targetDate, tz)
-            : await peekLeagueDay(l.id, targetDate, tz);
-          if (g) groups.push(g);
-          else pending++; // not built yet and not in the store → still pending
-        } catch (e) {
-          console.error(`[today] ${l.id}: ${e.message}`);
-          pending++;
-        }
-      }
-    };
-    await Promise.all(
-      Array.from({ length: Math.min(CONCURRENCY, leaguesToBuild.length || 1) }, worker)
-    );
-
-    const leagues = groups
-      .filter((g) => g && g.fixtures && g.fixtures.length)
-      .map((g) => ({ league: { ...g.league, continent: continentFor(g.league.country) }, season: g.season, fixtures: g.fixtures }))
-      .sort((a, b) => b.fixtures.length - a.fixtures.length);
-
-    const totalMatches = leagues.reduce((n, g) => n + g.fixtures.length, 0);
-    const partial = pending > 0;
-    const result = { date: targetDate, totalMatches, leagues, partial, pending };
-    // Only a COMPLETE slate is worth caching as the authoritative today view; a
-    // partial one must not mask the leagues still filling in (the snapshot/edge
-    // layers in app.js likewise skip persisting partials).
-    if (!partial) cacheSet(cacheKey, result, TTL.FIXTURES);
-    res.json({ ...result, fromCache: false });
+    const result = await swrGet(`snap:today:${targetDate}:${tz || "server"}`, {
+      build: () => buildTodaySlate(targetDate, tz),
+      limitMs: 10 * 60 * 1000,
+      allowStale: true,
+      keepS: 36 * 3600,
+      memS: TTL.FIXTURES,
+      save: (v) => !v.partial, // a slate still filling in is never stored as the day
+    });
+    res.json(result);
   } catch (err) {
     console.error(`[today] ${err.message}`);
     res.status(500).json({ error: err.message });
   }
 });
+
+async function buildTodaySlate(targetDate, tz) {
+  // Only leagues with a match on the day are built (one cheap fixtures-by-date pass
+  // per UTC day around it); falls back to every league if all probes fail.
+  const shiftYmd = (ymd, days) => {
+    const [y, mo, d] = ymd.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    dt.setUTCDate(dt.getUTCDate() + days);
+    return dt.toISOString().slice(0, 10);
+  };
+  const utcDates = [shiftYmd(targetDate, -1), targetDate, shiftYmd(targetDate, 1)];
+  const probes = await Promise.all(
+    utcDates.map((d) => fixturesOnDateCached(d).then((r) => ({ ok: true, r })).catch(() => ({ ok: false, r: [] })))
+  );
+  const probeFx = probes.flatMap((pr) => pr.r);
+  const bareByLeague = new Map();
+  const seen = new Set();
+  for (const f of probeFx) {
+    const id = String(f.leagueId);
+    if (!LEAGUES_BY_ID[id] || !f.startTimestamp || seen.has(f.id)) continue;
+    if (formatDate(new Date(f.startTimestamp * 1000), tz) !== targetDate) continue;
+    seen.add(f.id);
+    if (!bareByLeague.has(id)) bareByLeague.set(id, []);
+    bareByLeague.get(id).push(bareFixture(f));
+  }
+  let leaguesToBuild = LEAGUES;
+  if (probes.some((pr) => pr.ok)) {
+    const active = new Set(bareByLeague.keys());
+    for (const f of probeFx) if (f.status === "inprogress" && LEAGUES_BY_ID[String(f.leagueId)]) active.add(String(f.leagueId));
+    // Biggest slates first, so they're the ones ready inside the budget.
+    leaguesToBuild = LEAGUES.filter((l) => active.has(String(l.id)))
+      .sort((a, b) => (bareByLeague.get(String(b.id))?.length || 0) - (bareByLeague.get(String(a.id))?.length || 0));
+  }
+
+  const ids = leaguesToBuild.map((l) => String(l.id));
+  const { done, failed } = await runWithinBudget(ids,
+    (id) => buildLeagueDayAny(id, targetDate, tz, { allowStale: true }), LIST_FAST_MS);
+
+  const leagues = [];
+  let pending = 0;
+  for (const l of leaguesToBuild) {
+    const id = String(l.id);
+    const g = done.get(id);
+    if (g) {
+      if (g.fixtures?.length) leagues.push({ league: { ...g.league, continent: continentFor(g.league.country) }, season: g.season, fixtures: g.fixtures });
+      continue;
+    }
+    // Still building → pending (client polls). A league whose build failed isn't
+    // pending (it would poll forever); it shows plain fixtures until a later refresh.
+    if (!failed.has(id)) pending++;
+    const bare = bareByLeague.get(id);
+    if (bare?.length) leagues.push({ league: { ...l, continent: continentFor(l.country) }, season: null, fixtures: bare });
+  }
+  leagues.sort((a, b) => b.fixtures.length - a.fixtures.length);
+  const totalMatches = leagues.reduce((n, g) => n + g.fixtures.length, 0);
+  return { date: targetDate, totalMatches, leagues, partial: pending > 0, pending };
+}
 
 // ---- Europe → Domestic ------------------------------------------------------------
 //
@@ -1203,13 +1210,17 @@ const UEFA_COMPS = { "2": "UCL", "3": "UEL", "848": "UECL" };
 const NON_DOMESTIC = new Set(["2", "3", "848", "13", "11", "17", "18", "772", "1", "10", "667", "4", "5", "531", "15"]);
 const EURO_NEAR_DAYS = 7;
 
+// One day's worldwide fixture list (cheap, but a window needs up to ~17 of them):
+// shared across instances, served stale and refreshed behind after 10 min.
 async function fixturesOnDateCached(date) {
-  const key = `fbd:${date}`;
-  const hit = cacheGet(key);
-  if (hit) return hit;
-  const list = await fetchFixturesByDate(date);
-  cacheSet(key, list, 10 * 60);
-  return list;
+  const v = await swrGet(`fbd:${date}`, {
+    build: async () => ({ list: await fetchFixturesByDate(date) }),
+    limitMs: 10 * 60 * 1000,
+    allowStale: true,
+    keepS: 2 * 24 * 3600,
+    memS: 10 * 60,
+  });
+  return v.list;
 }
 
 // Build the league-days that the `wanted` fixtures (Map id → { leagueId,
@@ -1217,13 +1228,6 @@ async function fixturesOnDateCached(date) {
 // /today, each extended with `decorate(fx)`. Progressive under a time budget like
 // /today: league-days not reached in time count as `pending` (→ partial, the client
 // polls) and are served from the store/cache on the next request.
-// Past-deadline peek for any date: a past day reads the shared graded-results build.
-async function peekLeagueDayAny(leagueId, targetDate, tz) {
-  if (targetDate >= formatDate(new Date(), tz)) return peekLeagueDay(leagueId, targetDate, tz);
-  const r = await sharedGet(`results:${leagueId}:${targetDate}:${tz || "server"}`, TTL.FIXTURES);
-  return r ? resultsAsDay(r, targetDate) : null;
-}
-
 // Windowed sections (Standout Teams, Europe → Domestic) page back up to this far.
 const WINDOW_HISTORY_DAYS = 90;
 function windowFromQuery(q, tz) {
@@ -1258,29 +1262,29 @@ function windowRecord(leagues, isFeatured) {
 
 async function buildPickedFixtures(wanted, tz, decorate) {
   const localDate = (f) => formatDate(new Date(f.startTimestamp * 1000), tz);
-  const jobs = [...new Set([...wanted.values()].map((f) => `${f.leagueId}|${localDate(f)}`))].map((k) => k.split("|"));
-  const BUILD_BUDGET_MS = Number(process.env.TODAY_BUILD_BUDGET_MS || 45000);
-  const deadline = Date.now() + BUILD_BUDGET_MS;
+  const jobOf = (f) => `${f.leagueId}|${localDate(f)}`;
+  const jobs = [...new Set([...wanted.values()].map(jobOf))];
+  const { done, failed } = await runWithinBudget(jobs, (k) => {
+    const [lid, d] = k.split("|");
+    return buildLeagueDayAny(lid, d, tz, { allowStale: true });
+  }, LIST_FAST_MS);
+
   const groups = new Map(); // leagueId -> { league, season, fixtures }
-  let pending = 0, cursor = 0;
-  const worker = async () => {
-    while (cursor < jobs.length) {
-      const [lid, d] = jobs[cursor++];
-      try {
-        const g = Date.now() < deadline ? await buildLeagueDayAny(lid, d, tz) : await peekLeagueDayAny(lid, d, tz);
-        if (!g) { pending++; continue; }
-        for (const fx of g.fixtures || []) {
-          if (!wanted.has(String(fx.id))) continue;
-          if (!groups.has(lid)) groups.set(lid, { league: { ...g.league, continent: continentFor(g.league.country) }, season: g.season, fixtures: [] });
-          groups.get(lid).fixtures.push({ ...fx, ...decorate(fx) });
-        }
-      } catch (e) {
-        console.error(`[picked] ${lid} ${d}: ${e.message}`);
-        pending++;
-      }
-    }
+  const add = (lid, league, season, fx) => {
+    if (!groups.has(lid)) groups.set(lid, { league: { ...league, continent: continentFor(league.country) }, season, fixtures: [] });
+    groups.get(lid).fixtures.push({ ...fx, ...decorate(fx) });
   };
-  await Promise.all(Array.from({ length: Math.min(4, jobs.length || 1) }, worker));
+  for (const k of jobs) {
+    const [lid] = k.split("|");
+    const g = done.get(k);
+    if (g) {
+      for (const fx of g.fixtures || []) if (wanted.has(String(fx.id))) add(lid, g.league, g.season, fx);
+      continue;
+    }
+    // Not built yet: plain fixtures now, predictions on the client's next poll.
+    for (const f of wanted.values()) if (jobOf(f) === k) add(lid, LEAGUES_BY_ID[lid], null, bareFixture(f));
+  }
+  const pending = jobs.filter((k) => !done.has(k) && !failed.has(k)).length;
   const leagues = [...groups.values()]
     .map((g) => ({ ...g, fixtures: g.fixtures.sort((x, y) => x.startTimestamp - y.startTimestamp) }))
     .sort((x, y) => y.fixtures.length - x.fixtures.length);
@@ -1404,10 +1408,28 @@ router.get("/euro-domestic", async (req, res) => {
 const STANDOUT_BARS = { scored: 85, win: 60, home: 55, away: 45 };
 const ELITE_BARS = { scored: 90, win: 65, home: 60, away: 55 };
 
+// The season scan behind Standout Teams (and every card's season line) is shared
+// across instances and refreshed in the background every 6h. A scan with failed
+// leagues isn't stored; it's reused for 2 min in this instance so the client's
+// poll retries it without hammering the API.
 async function getStandoutTeams() {
-  const cacheKey = "standouts:list";
-  const hit = cacheGet(cacheKey);
-  if (hit) return hit;
+  const partial = cacheGet("standouts:list:partial");
+  if (partial) return partial;
+  return swrGet("standouts:list", {
+    build: async () => {
+      const out = await computeStandoutTeams();
+      if (out.failed) cacheSet("standouts:list:partial", out, 2 * 60);
+      return out;
+    },
+    limitMs: TTL.TEAM_FORM * 1000,
+    allowStale: true,
+    keepS: 2 * 24 * 3600,
+    memS: TTL.TEAM_FORM,
+    save: (v) => !v.failed && v.teams?.length > 0,
+  });
+}
+
+async function computeStandoutTeams() {
   const leagues = LEAGUES.filter((l) => !NON_DOMESTIC.has(String(l.id)) && !CUP_RX.test(l.name) && !l.friendly && !/friendl/i.test(l.name));
   const teams = new Map();
   // Scan one league's finished games into `teams`. Throws on an upstream error so the
@@ -1522,9 +1544,7 @@ async function getStandoutTeams() {
   // standouts, so an incomplete list is only held briefly and flagged — the route
   // reports it as partial and the client's poll triggers a rebuild (the leagues that
   // did load come straight from cache).
-  const out = { builtAt: Date.now(), leagues: leagues.length, failed, complete: failed === 0, teams: list, inForm, allStats };
-  if (list.length) cacheSet(cacheKey, out, failed ? 2 * 60 : TTL.TEAM_FORM);
-  return out;
+  return { builtAt: Date.now(), leagues: leagues.length, failed, complete: failed === 0, teams: list, inForm, allStats };
 }
 
 // A team's season line for a fixture card: standouts carry their #rank (and ★ elite),
@@ -2943,9 +2963,6 @@ async function activeLeagueIds(targetDate, tz) {
   return ids.length ? ids : LEAGUES.map((l) => String(l.id));
 }
 
-// Graded results: a past day is final (keep a week); today still fills in as games
-// finish (20 min).
-const resultsTtl = (targetDate, tz) => (targetDate < formatDate(new Date(), tz) ? 7 * 24 * 3600 : 20 * 60);
 
 
 router.get("/blend-bets", async (req, res) => {

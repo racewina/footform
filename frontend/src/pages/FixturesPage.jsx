@@ -797,7 +797,7 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
         {!showLoading && isPartial && (
           <div style={styles.partialNote}>
             <span style={styles.partialDot} aria-hidden="true" />
-            <span>Loading more leagues… the biggest are shown first.</span>
+            <span>Predictions are still loading for some matches — they fill in automatically.</span>
           </div>
         )}
         {isError && <p style={styles.error}>{error.message}</p>}
@@ -889,9 +889,9 @@ function FixtureCard({ fixture, league, season, highlight, showLeague, live, foc
   const propsSeason = isWorldCup ? Number(season) - 1 : Number(season);
   // Some leagues (e.g. club friendlies) opt out of player props — squads and
   // minutes there are too unreliable to price.
-  const canShowPlayers = Number.isFinite(propsSeason) && !!fixture.id && !league?.noProps;
+  const canShowPlayers = Number.isFinite(propsSeason) && !!fixture.id && !league?.noProps && !fixture.predictionPending;
   // Corners apply to any match with both team ids (data coverage permitting).
-  const canShowCorners = !!(fixture.id && fixture.homeTeam?.id && fixture.awayTeam?.id);
+  const canShowCorners = !!(fixture.id && fixture.homeTeam?.id && fixture.awayTeam?.id) && !fixture.predictionPending;
 
   return (
     <div ref={rootRef} style={{ ...styles.card, ...(ring ? styles.cardFocused : {}) }}>
@@ -983,6 +983,12 @@ function FixtureCard({ fixture, league, season, highlight, showLeague, live, foc
           prediction={p}
           onClose={() => setShowAnalysis(false)}
         />
+      )}
+
+      {fixture.predictionPending && (
+        <div style={styles.predPending}>
+          <span style={styles.predPendingDot} /> Prediction loading…
+        </div>
       )}
 
       {p?.markets && (() => {
@@ -1499,6 +1505,8 @@ const styles = {
   euroTag: { fontSize: 11, color: "var(--text2)", background: "var(--bg3)", border: "1px solid var(--border)", borderRadius: 6, padding: "2px 7px", lineHeight: 1.4 },
   tagMuted: { opacity: 0.7, background: "transparent" },
   euroTagComp: { color: "var(--accent)", fontWeight: 700, marginRight: 2 },
+  predPending: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text3)", padding: "6px 0 2px" },
+  predPendingDot: { width: 6, height: 6, borderRadius: 3, background: "var(--accent)", animation: "ffPulse 1.2s ease-in-out infinite" },
   backToNow: { marginLeft: 8, fontSize: 11, background: "none", border: "none", color: "var(--accent)", cursor: "pointer", padding: 0, textDecoration: "underline" },
   historyRecord: { fontSize: 12, fontWeight: 600, color: "var(--text)", marginTop: 2 },
   todayTag: { fontSize: 11, color: "var(--accent)", border: "1px solid var(--accent)", borderRadius: 4, padding: "1px 6px" },
