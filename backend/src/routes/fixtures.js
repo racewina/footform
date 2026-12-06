@@ -17,6 +17,8 @@ import {
   fetchFixturesByDate,
   fetchTeamByName,
   fetchHeadToHead,
+  fetchStandings,
+  fetchHeadToHeadEvents,
 } from "../services/apifootball.js";
 import { computePrediction, parseFormFromEvents, blendPrediction, leagueBaselines, FORM_HALF_LIFE_DAYS } from "../services/predictions.js";
 
@@ -715,7 +717,7 @@ function resultsAsDay(r, targetDate) {
 // Leak-free model predictions for a league's finished matches in a date window:
 // each team's form and Elo exactly as they stood before kickoff. The shared core
 // of the record/backtest views (buildLeagueWindow) and the calibration study.
-export async function predictLeagueWindow(leagueId, dateSet, tz, { calibrate = true } = {}) {
+export async function predictLeagueWindow(leagueId, dateSet, tz, { calibrate = true, ids = null } = {}) {
   const league = LEAGUES_BY_ID[leagueId];
   if (!league) return null;
 
@@ -728,7 +730,8 @@ export async function predictLeagueWindow(leagueId, dateSet, tz, { calibrate = t
   const inWindow = events.filter((e) => {
     if (!e.startTimestamp || e.status?.type !== "finished") return false;
     if (e.homeScore?.current == null || e.awayScore?.current == null) return false;
-    return dateSet.has(formatDate(new Date(e.startTimestamp * 1000), tz));
+    // `ids`: predict exactly these matches (Match Centre) instead of a date window.
+    return ids ? ids.has(e.id) : dateSet.has(formatDate(new Date(e.startTimestamp * 1000), tz));
   });
   if (!inWindow.length) return { league, rows: [] };
 
@@ -2146,6 +2149,285 @@ router.get("/props-finder", async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+// ---- Match Centre ----------------------------------------------------------------
+//
+// Everything for pre-match research in one panel (the Sofascore routine, inside
+// FootForm): league tables (full / home / away / form), each side's recent matches
+// and the head-to-head with our model's pre-match call graded ✓/✗, venue-split
+// market numbers (over 2.5, BTTS, 2+ …) with plain-English check lines, rest days,
+// and the bookmakers' implied probabilities to set against our own.
+//
+// Cost: standings = 1 call per league (shared 6h); team histories are the same
+// cached last-20 the model already uses; H2H = 1 call. The finished panel is
+// shared across instances (stale-while-revalidate, 3h).
+
+const teamLogoUrl = (id) => (id ? `https://media.api-sports.io/football/teams/${id}.png` : null);
+const isDomesticLeague = (lid) => {
+  const lg = LEAGUES_BY_ID[String(lid)];
+  return Boolean(lg && !NON_DOMESTIC.has(String(lid)) && !CUP_RX.test(lg.name) && !lg.friendly && !/friendl/i.test(lg.name));
+};
+const isFinishedScored = (e) => e.status?.type === "finished" && e.homeScore?.current != null && e.awayScore?.current != null;
+
+// Last-N table and last-5 form string per team from a league's season events.
+function formTableFrom(events, n = 6) {
+  const games = new Map(); // teamId -> { team, list: [{gf, ga}] } (oldest → newest)
+  for (const e of events.filter(isFinishedScored).sort((a, b) => a.startTimestamp - b.startTimestamp)) {
+    const hs = e.homeScore.current, as = e.awayScore.current;
+    for (const [t, gf, ga] of [[e.homeTeam, hs, as], [e.awayTeam, as, hs]]) {
+      if (!t?.id) continue;
+      if (!games.has(t.id)) games.set(t.id, { team: t, list: [] });
+      games.get(t.id).list.push({ gf, ga });
+    }
+  }
+  const out = new Map();
+  for (const [id, { team, list }] of games) {
+    const r = { P: 0, W: 0, D: 0, L: 0, GF: 0, GA: 0 };
+    for (const g of list.slice(-n)) { r.P++; r.GF += g.gf; r.GA += g.ga; r[g.gf > g.ga ? "W" : g.gf === g.ga ? "D" : "L"]++; }
+    out.set(id, { team, last: r, all: list, form: list.slice(-5).map((g) => (g.gf > g.ga ? "W" : g.gf === g.ga ? "D" : "L")).join("") });
+  }
+  return out;
+}
+
+// One league's table for the Match Centre: the official standings (group holding
+// the teams) with a computed last-6 form table; computed entirely from the season's
+// results when the feed has no standings.
+async function centreTable(leagueId, teamIds) {
+  const league = LEAGUES_BY_ID[String(leagueId)];
+  const season = await getCurrentSeason(leagueId);
+  if (!league || !season) return null;
+  const [events, groups] = await Promise.all([
+    getLeaguePastEvents(leagueId, season.id).catch(() => []),
+    swrGet(`standings:${leagueId}:${season.id}`, {
+      build: async () => ({ groups: await fetchStandings(leagueId, season.id) }),
+      limitMs: 6 * 3600 * 1000, allowStale: true, keepS: 3 * 24 * 3600, memS: 3600,
+    }).then((v) => v?.groups || []).catch(() => []),
+  ]);
+  const form = formTableFrom(events);
+  let rows = (groups.find((g) => g.some((r) => teamIds.includes(r.id))) || groups[0] || []);
+  if (!rows.length) {
+    // No standings feed: build all/home/away from the season's results.
+    const acc = new Map();
+    for (const e of events.filter(isFinishedScored)) {
+      const hs = e.homeScore.current, as = e.awayScore.current;
+      for (const [t, gf, ga, side] of [[e.homeTeam, hs, as, "home"], [e.awayTeam, as, hs, "away"]]) {
+        if (!t?.id) continue;
+        if (!acc.has(t.id)) acc.set(t.id, { id: t.id, name: t.name, logo: teamLogoUrl(t.id), zone: null, group: null, all: { P: 0, W: 0, D: 0, L: 0, GF: 0, GA: 0 }, home: { P: 0, W: 0, D: 0, L: 0, GF: 0, GA: 0 }, away: { P: 0, W: 0, D: 0, L: 0, GF: 0, GA: 0 } });
+        const r = acc.get(t.id);
+        for (const k of ["all", side]) { const x = r[k]; x.P++; x.GF += gf; x.GA += ga; x[gf > ga ? "W" : gf === ga ? "D" : "L"]++; }
+      }
+    }
+    rows = [...acc.values()]
+      .map((r) => ({ ...r, Pts: 3 * r.all.W + r.all.D, GD: r.all.GF - r.all.GA }))
+      .sort((a, b) => b.Pts - a.Pts || b.GD - a.GD || b.all.GF - a.all.GF)
+      .map((r, i) => ({ ...r, pos: i + 1 }));
+  }
+  if (!rows.length) return null;
+  return {
+    league: { id: String(leagueId), name: league.name, country: league.country, flag: league.flag },
+    group: rows[0]?.group && rows[0].group !== league.name ? rows[0].group : null,
+    rows: rows.map((r) => {
+      const f = form.get(r.id);
+      return { pos: r.pos, id: r.id, name: r.name, logo: r.logo || teamLogoUrl(r.id), zone: r.zone, all: r.all, home: r.home, away: r.away, form6: f?.last || null, form: r.form || f?.form || "" };
+    }),
+  };
+}
+
+// A match row for the Matches tab, from `teamId`'s point of view (null = neutral).
+function centreMatchRow(e, teamId) {
+  const hs = e.homeScore?.current, as = e.awayScore?.current;
+  let result = null;
+  if (teamId && hs != null && as != null) {
+    const [f, a] = e.homeTeam?.id === teamId ? [hs, as] : [as, hs];
+    result = f > a ? "W" : f === a ? "D" : "L";
+  }
+  return {
+    id: e.id, ts: e.startTimestamp, leagueId: e.leagueId != null ? String(e.leagueId) : null, leagueName: e.leagueName || LEAGUES_BY_ID[String(e.leagueId)]?.name || null,
+    home: { id: e.homeTeam?.id, name: e.homeTeam?.name, logo: teamLogoUrl(e.homeTeam?.id) },
+    away: { id: e.awayTeam?.id, name: e.awayTeam?.name, logo: teamLogoUrl(e.awayTeam?.id) },
+    hs: hs ?? null, as: as ?? null, result,
+  };
+}
+
+// Venue-split market numbers from a team's finished matches (newest first).
+function marketStats(events, teamId, venue, n = 10) {
+  const list = events
+    .filter((e) => isFinishedScored(e) && (!venue || (venue === "home" ? e.homeTeam?.id === teamId : e.awayTeam?.id === teamId)))
+    .slice(0, n);
+  if (!list.length) return null;
+  const c = { n: list.length, W: 0, D: 0, L: 0, gf: 0, ga: 0, over15: 0, over25: 0, btts: 0, scored1: 0, scored2: 0, cleanSheet: 0, failedToScore: 0 };
+  for (const e of list) {
+    const isHome = e.homeTeam?.id === teamId;
+    const f = isHome ? e.homeScore.current : e.awayScore.current;
+    const a = isHome ? e.awayScore.current : e.homeScore.current;
+    c[f > a ? "W" : f === a ? "D" : "L"]++;
+    c.gf += f; c.ga += a;
+    if (f + a >= 2) c.over15++;
+    if (f + a >= 3) c.over25++;
+    if (f > 0 && a > 0) c.btts++;
+    if (f >= 1) c.scored1++;
+    if (f >= 2) c.scored2++;
+    if (a === 0) c.cleanSheet++;
+    if (f === 0) c.failedToScore++;
+  }
+  const pct = (k) => Math.round((100 * c[k]) / c.n);
+  return {
+    n: c.n, W: c.W, D: c.D, L: c.L,
+    ppg: +((3 * c.W + c.D) / c.n).toFixed(2),
+    gf: +(c.gf / c.n).toFixed(2), ga: +(c.ga / c.n).toFixed(2),
+    over15: pct("over15"), over25: pct("over25"), btts: pct("btts"),
+    scored1: pct("scored1"), scored2: pct("scored2"), cleanSheet: pct("cleanSheet"), failedToScore: pct("failedToScore"),
+    counts: { over15: c.over15, over25: c.over25, btts: c.btts, scored2: c.scored2, cleanSheet: c.cleanSheet, failedToScore: c.failedToScore, W: c.W },
+  };
+}
+
+// Plain-English lines for the strongest venue trends (n ≥ 6, ≥ 70%; or ≤ 20% for
+// over 2.5 / BTTS / wins).
+function checkLines(name, venueLabel, st) {
+  if (!st || st.n < 6) return [];
+  const of = `of ${name}'s last ${st.n} ${venueLabel} games`;
+  const their = `of their last ${st.n} ${venueLabel} games`;
+  const defs = {
+    over25: (h, low) => `Over 2.5 landed in ${low ? "only " : ""}${h} ${of}`,
+    btts: (h, low) => `Both teams scored in ${low ? "only " : ""}${h} ${of}`,
+    scored2: (h) => `${name} scored 2+ in ${h} ${their}`,
+    cleanSheet: (h) => `${name} kept a clean sheet in ${h} ${their}`,
+    failedToScore: (h) => `${name} failed to score in ${h} ${their}`,
+    W: (h, low) => `${name} won ${low ? "only " : ""}${h} ${their}`,
+  };
+  const out = [];
+  for (const [k, text] of Object.entries(defs)) {
+    const hits = st.counts[k];
+    const p = (100 * hits) / st.n;
+    const low = p <= 20 && ["over25", "btts", "W"].includes(k);
+    if (p >= 70 || low) out.push({ text: text(hits, low), strength: Math.round(p), market: k, high: !low });
+  }
+  return out;
+}
+
+// Bookmaker implied probabilities (margin removed within each market) from the
+// best prices in the odds feed.
+function bookImplied(odds) {
+  const b = odds?.best;
+  if (!b) return null;
+  const pair = (yes, no) => {
+    const y = b[yes]?.odd, n = b[no]?.odd;
+    if (!(y > 1) || !(n > 1)) return null;
+    return { odd: y, implied: Math.round((100 * (1 / y)) / (1 / y + 1 / n)) };
+  };
+  const out = { bookmakers: odds.bookmakers || null };
+  const h = b.homeWin?.odd, d = b.draw?.odd, a = b.awayWin?.odd;
+  if (h > 1 && d > 1 && a > 1) {
+    const s = 1 / h + 1 / d + 1 / a;
+    out.homeWin = { odd: h, implied: Math.round((100 / h) / s) };
+    out.draw = { odd: d, implied: Math.round((100 / d) / s) };
+    out.awayWin = { odd: a, implied: Math.round((100 / a) / s) };
+  }
+  out.over15 = pair("over15", "under15");
+  out.over25 = pair("over25", "under25");
+  out.over35 = pair("over35", "under35");
+  out.btts = pair("bttsYes", "bttsNo");
+  out.home2Plus = pair("home2Plus", "homeUnder2");
+  out.away2Plus = pair("away2Plus", "awayUnder2");
+  return out;
+}
+
+// Our pre-match call (match winner) for past matches in covered leagues' current
+// season, leak-free (form + Elo as of kickoff). Map eventId → { pick, pct, hit }.
+async function modelCalls(rows) {
+  const byLeague = new Map();
+  for (const r of rows) {
+    if (!r.leagueId || !LEAGUES_BY_ID[r.leagueId] || r.hs == null) continue;
+    if (!byLeague.has(r.leagueId)) byLeague.set(r.leagueId, new Set());
+    byLeague.get(r.leagueId).add(r.id);
+  }
+  const calls = new Map();
+  await Promise.all([...byLeague].map(async ([lid, ids]) => {
+    const r = await predictLeagueWindow(lid, null, undefined, { ids }).catch(() => null);
+    for (const row of r?.rows || []) {
+      const g = gradeMatch(row.prediction.markets, row.homeScore, row.awayScore);
+      calls.set(row.event.id, { pick: g.grades.winner.call, pct: g.grades.winner.pct, hit: g.grades.winner.hit });
+    }
+  }));
+  return calls;
+}
+
+async function buildMatchCentre(fixtureId) {
+  const fx = await fetchFixtureTeams(fixtureId);
+  if (!fx?.home?.id || !fx?.away?.id) return null;
+  const homeId = fx.home.id, awayId = fx.away.id;
+  const kickoff = fx.kickoff || Math.floor(Date.now() / 1000);
+  const leagueId = fx.leagueId != null ? String(fx.leagueId) : null;
+
+  const [homeEv, awayEv, h2hEv, odds] = await Promise.all([
+    getTeamEvents(homeId).catch(() => []),
+    getTeamEvents(awayId).catch(() => []),
+    swrGet(`h2h:${Math.min(homeId, awayId)}-${Math.max(homeId, awayId)}`, {
+      build: async () => ({ events: await fetchHeadToHeadEvents(homeId, awayId, 10) }),
+      limitMs: 24 * 3600 * 1000, allowStale: true, keepS: 3 * 24 * 3600, memS: 3600,
+    }).then((v) => v?.events || []).catch(() => []),
+    fx.status !== "finished" ? getFixtureOdds(fixtureId).catch(() => null) : null,
+  ]);
+  const before = (list) => list.filter((e) => e.id !== Number(fixtureId) && e.startTimestamp && e.startTimestamp < kickoff && isFinishedScored(e))
+    .sort((a, b) => b.startTimestamp - a.startTimestamp);
+  const homePast = before(homeEv), awayPast = before(awayEv), h2hPast = before(h2hEv);
+
+  // Tables: the match's own league when it's a domestic league; otherwise (cups,
+  // Europe) each side's domestic league — the latest one in its history.
+  const domesticOf = (past) => past.find((e) => isDomesticLeague(e.leagueId))?.leagueId;
+  const tableLeagues = isDomesticLeague(leagueId)
+    ? [leagueId]
+    : [...new Set([domesticOf(homePast), domesticOf(awayPast)].filter(Boolean).map(String))];
+  const tables = (await Promise.all(tableLeagues.map((lid) => centreTable(lid, [homeId, awayId]).catch(() => null)))).filter(Boolean);
+
+  const homeRows = homePast.slice(0, 15).map((e) => centreMatchRow(e, homeId));
+  const awayRows = awayPast.slice(0, 15).map((e) => centreMatchRow(e, awayId));
+  const h2hRows = h2hPast.map((e) => centreMatchRow(e, homeId));
+  // Grading our past calls needs each opponent's history + Elo, so it can be slow
+  // cold. Give it a few seconds; if it isn't done, answer without the marks
+  // (modelPending → not stored, the client refetches) and let it finish behind.
+  const callsP = modelCalls([...homeRows.slice(0, 10), ...awayRows.slice(0, 10), ...h2hRows]).catch(() => new Map());
+  let timer;
+  const calls = await Promise.race([callsP, new Promise((r) => { timer = setTimeout(() => r(null), 4000); })]);
+  clearTimeout(timer);
+  if (!calls) { try { waitUntil(callsP); } catch { /* local */ } }
+  for (const r of [...homeRows, ...awayRows, ...h2hRows]) if (calls?.has(r.id)) r.model = calls.get(r.id);
+
+  const restDays = (past) => (past[0] ? Math.floor((kickoff - past[0].startTimestamp) / 86400) : null);
+  const homeName = fx.home.name, awayName = fx.away.name;
+  const venue = { home: marketStats(homePast, homeId, "home"), away: marketStats(awayPast, awayId, "away") };
+  const overall = { home: marketStats(homePast, homeId, null), away: marketStats(awayPast, awayId, null) };
+  const lines = [...checkLines(homeName, "home", venue.home), ...checkLines(awayName, "away", venue.away)]
+    .sort((a, b) => Math.abs(b.strength - 50) - Math.abs(a.strength - 50));
+
+  return {
+    fixtureId: Number(fixtureId), kickoff, status: fx.status, modelPending: !calls,
+    league: leagueId ? { id: leagueId, name: fx.leagueName } : null,
+    home: { id: homeId, name: homeName, logo: teamLogoUrl(homeId), restDays: restDays(homePast) },
+    away: { id: awayId, name: awayName, logo: teamLogoUrl(awayId), restDays: restDays(awayPast) },
+    tables,
+    matches: { home: homeRows, away: awayRows, h2h: h2hRows },
+    markets: { venue, overall, lines, book: bookImplied(odds) },
+  };
+}
+
+router.get("/match/:fixtureId/centre", async (req, res) => {
+  const fixtureId = String(req.params.fixtureId || "");
+  if (!/^\d+$/.test(fixtureId)) return res.status(400).json({ error: "Bad fixture id" });
+  try {
+    const out = await swrGet(`centre:v1:${fixtureId}`, {
+      build: () => buildMatchCentre(fixtureId),
+      limitMs: 3 * 3600 * 1000, allowStale: true, keepS: 3 * 24 * 3600, memS: 30 * 60,
+      save: (v) => !v.modelPending,
+    });
+    if (!out) return res.status(404).json({ error: "Match not found" });
+    res.json(out);
+  } catch (err) {
+    console.error(`[centre] ${fixtureId}: ${err.message}`);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 
 // Team corner markets for one fixture: per-team first-half 2+/3+ probabilities
 // and a projected full-match corner count for each side (plus the match total).

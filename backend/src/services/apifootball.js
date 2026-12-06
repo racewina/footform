@@ -658,3 +658,35 @@ export async function fetchFixturesByDate(date) {
     }))
     .filter((x) => x.id && x.leagueId);
 }
+
+// League standings (/standings) — every group's table, with home/away splits and the
+// feed's zone label per rank ("Promotion - Champions League (League phase)",
+// "Relegation - …"). Leagues with conferences/groups return several tables.
+export async function fetchStandings(leagueId, season) {
+  const json = await request(`/standings?league=${leagueId}&season=${season}`);
+  const groups = json?.response?.[0]?.league?.standings || [];
+  const split = (s) => ({
+    P: s?.played ?? 0, W: s?.win ?? 0, D: s?.draw ?? 0, L: s?.lose ?? 0,
+    GF: s?.goals?.for ?? 0, GA: s?.goals?.against ?? 0,
+  });
+  return groups.map((rows) => (rows || []).map((r) => ({
+    pos: r.rank,
+    id: r.team?.id ?? null,
+    name: r.team?.name ?? null,
+    logo: r.team?.logo || null,
+    group: r.group || null,
+    Pts: r.points ?? 0,
+    GD: r.goalsDiff ?? 0,
+    form: r.form || "",
+    zone: r.description || null,
+    all: split(r.all),
+    home: split(r.home),
+    away: split(r.away),
+  })));
+}
+
+// The last `n` meetings of two teams as full events (same shape as team history).
+export async function fetchHeadToHeadEvents(teamA, teamB, n = 10) {
+  const json = await request(`/fixtures/headtohead?h2h=${teamA}-${teamB}&last=${n}`);
+  return adaptFixtures(json).events;
+}

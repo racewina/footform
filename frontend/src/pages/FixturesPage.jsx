@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
+import MatchCentre from "../components/MatchCentre.jsx";
 
 function ymd(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -875,6 +876,7 @@ function FixtureCard({ fixture, league, season, highlight, showLeague, live, foc
   const [showAnalysis, setShowAnalysis] = useState(false);
   const [showPlayers, setShowPlayers] = useState(false);
   const [showCorners, setShowCorners] = useState(false);
+  const [showCentre, setShowCentre] = useState(false);
   const p = fixture.prediction;
   const kickoff = fixture.startTimestamp
     ? new Date(fixture.startTimestamp * 1000).toLocaleString(undefined, { ...(multiDay ? { weekday: "short" } : {}), hour: "2-digit", minute: "2-digit" })
@@ -892,6 +894,8 @@ function FixtureCard({ fixture, league, season, highlight, showLeague, live, foc
   const canShowPlayers = Number.isFinite(propsSeason) && !!fixture.id && !league?.noProps && !fixture.predictionPending;
   // Corners apply to any match with both team ids (data coverage permitting).
   const canShowCorners = !!(fixture.id && fixture.homeTeam?.id && fixture.awayTeam?.id) && !fixture.predictionPending;
+  // Match Centre: tables, recent matches + H2H, market numbers (any match with both teams).
+  const canShowCentre = !!(fixture.id && fixture.homeTeam?.id && fixture.awayTeam?.id);
 
   return (
     <div ref={rootRef} style={{ ...styles.card, ...(ring ? styles.cardFocused : {}) }}>
@@ -1045,6 +1049,19 @@ function FixtureCard({ fixture, league, season, highlight, showLeague, live, foc
           </div>
         );
       })()}
+
+      {canShowCentre && (
+        <div style={styles.actionRow}>
+          <button
+            style={{ ...styles.actionBtn, ...(showCentre ? styles.actionBtnActive : {}) }}
+            onClick={() => setShowCentre((v) => !v)}
+            aria-expanded={showCentre}
+          >
+            <span aria-hidden="true">📊</span> Match Centre <span style={{ color: "var(--text3)" }}>· table, form, H2H</span>
+          </button>
+        </div>
+      )}
+      {canShowCentre && showCentre && <MatchCentre fixture={fixture} />}
 
       {(canShowPlayers || canShowCorners || p?.markets) && (
         <div className="ff-actionrow" style={styles.actionRow}>
