@@ -166,6 +166,13 @@ async function readStored(key, memS) {
 // Usable stored value for this caller, scheduling a refresh when due; else null.
 function usable(key, v, opts) {
   if (!v) return null;
+  // A build stored before timestamps existed: of unknown age, so a visitor list may
+  // still show it (refreshed behind), but a strict caller rebuilds.
+  if (!v.savedAt) {
+    if (!opts.allowStale) return null;
+    refreshInBackground(key, opts);
+    return v;
+  }
   const age = ageOf(v);
   const limit = limitOf(opts, v);
   const maxAge = opts.allowStale ? Math.max(limit, opts.keepS * 1000) : limit;
