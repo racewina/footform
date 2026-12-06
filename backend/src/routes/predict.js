@@ -125,6 +125,8 @@ async function getTeamIndex() {
   return indexBuild;
 }
 
+// The warm cron builds the index ahead of the first type-ahead.
+export const warmTeamIndex = () => getTeamIndex().then((i) => i?.teams?.length || 0);
 export const teamPath = (t) => `/predict/team/${t.id}-${slugify(t.name)}`;
 export const fixturePath = (f) => `/predict/${slugify(f.home.name)}-vs-${slugify(f.away.name)}-${f.id}`;
 

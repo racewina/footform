@@ -10,6 +10,7 @@
   "rewrites": [
     { "source": "/api/cron/agent-report", "destination": "/api/agent" },
     { "source": "/api/cron/week-picks", "destination": "/api/agent" },
+    { "source": "/api/cron/warm", "destination": "/api/agent" },
     { "source": "/api/(.*)", "destination": "/api" },
     { "source": "/leagues", "destination": "/api" },
     { "source": "/league/(.*)", "destination": "/api" },
@@ -19,7 +20,7 @@
     { "source": "/scan/(.*)", "destination": "/api" }
   ],
   "crons": [
-    { "path": "/api/cron/warm", "schedule": "0 */2 * * *" },
+    { "path": "/api/cron/warm", "schedule": "0 * * * *" },
     { "path": "/api/cron/telegram-push", "schedule": "15 * * * *" },
     { "path": "/api/cron/agent-report", "schedule": "15,35 * * * *" }
   ],

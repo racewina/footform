@@ -182,6 +182,8 @@ const STATUS_SEGMENTS = [
 
 // Standout Teams + Europe → Domestic: fixtures are paged in windows of this many days.
 const STANDOUT_WINDOW = 3;
+// How many windows back ‹ Prev can page (30 × 3 days ≈ the 90-day server limit).
+const HISTORY_WINDOWS = 30;
 
 // Europe → Domestic view: which European competition the side(s) played this week.
 const EURO_COMPS = [["UCL", "Champions League"], ["UEL", "Europa League"], ["UECL", "Conference League"]];
@@ -244,7 +246,7 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
   // Standout Teams: the season's outstanding sides (all leagues) and their fixtures,
   // paged STANDOUT_WINDOW days at a time (Next › / ‹ Prev), starting today.
   const isStandouts = leagueId === "standouts";
-  const [winOffset, setWinOffset] = useState(0); // windows ahead of today
+  const [winOffset, setWinOffset] = useState(0); // windows ahead of today (negative = history)
   const [standoutFilter, setStandoutFilter] = useState("all"); // "all" | "elite" | "hot"
   const winStart = (() => { const d = startOfToday(); d.setDate(d.getDate() + winOffset * STANDOUT_WINDOW); return d; })();
   const winEnd = (() => { const d = new Date(winStart); d.setDate(d.getDate() + STANDOUT_WINDOW - 1); return d; })();
@@ -260,7 +262,9 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ["fixtures", leagueId, multiDay ? winStr : dateStr],
     queryFn: () => fetchFixtures(leagueId, multiDay ? winStr : dateStr),
-    placeholderData: (prev) => prev, // keep the list visible while a new date loads (v5)
+    // Keep the list visible while a new date loads (v5) — but only within the same
+    // section, so switching sections never shows the previous section's matches.
+    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey?.[1] === leagueId ? prev : undefined),
     // A busy day returns progressively (partial slate + remaining leagues still
     // building server-side). Poll until it's complete so the rest fill in on
     // their own instead of the user having to reload.
@@ -473,9 +477,9 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
       {multiDay ? (
         <div className="ff-datebar" style={{ ...styles.dateBar, paddingRight: 52 }}>
           <button
-            style={{ ...styles.navBtn, ...(winOffset === 0 ? { opacity: 0.35, cursor: "default" } : {}) }}
-            disabled={winOffset === 0}
-            onClick={() => { setHourFilter("all"); setLeagueFilter([]); setWinOffset((o) => Math.max(0, o - 1)); }}
+            style={{ ...styles.navBtn, ...(winOffset <= -HISTORY_WINDOWS ? { opacity: 0.35, cursor: "default" } : {}) }}
+            disabled={winOffset <= -HISTORY_WINDOWS}
+            onClick={() => { setHourFilter("all"); setLeagueFilter([]); setWinOffset((o) => Math.max(-HISTORY_WINDOWS, o - 1)); }}
             aria-label="Previous 3 days"
             title="Previous 3 days"
           >
@@ -487,7 +491,22 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
               {" – "}
               {winEnd.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}
               {winOffset === 0 && <span style={{ ...styles.todayTag, marginLeft: 8 }}>Next 3 days</span>}
+              {winOffset < 0 && <span style={{ ...styles.todayTag, marginLeft: 8 }}>History</span>}
+              {winOffset < 0 && (
+                <button style={styles.backToNow} onClick={() => { setHourFilter("all"); setLeagueFilter([]); setWinOffset(0); }}>
+                  Back to now ›
+                </button>
+              )}
             </span>
+            {winOffset < 0 && data?.record && data?.from === winStr && (
+              <span style={styles.historyRecord}>
+                {isEuroDom ? "European clubs" : "Standout sides"}: {data.record.W}W {data.record.D}D {data.record.L}L
+                {" · "}{data.record.played} match{data.record.played === 1 ? "" : "es"}
+                {data.record.winnerTotal > 0 && (
+                  <> · model winner {data.record.winnerHits}/{data.record.winnerTotal} ({Math.round((100 * data.record.winnerHits) / data.record.winnerTotal)}%)</>
+                )}
+              </span>
+            )}
             <span style={styles.euroBannerSub}>
               {isEuroDom
                 ? "League matches of clubs with a Champions, Europa or Conference League game within a week"
@@ -1480,6 +1499,8 @@ const styles = {
   euroTag: { fontSize: 11, color: "var(--text2)", background: "var(--bg3)", border: "1px solid var(--border)", borderRadius: 6, padding: "2px 7px", lineHeight: 1.4 },
   tagMuted: { opacity: 0.7, background: "transparent" },
   euroTagComp: { color: "var(--accent)", fontWeight: 700, marginRight: 2 },
+  backToNow: { marginLeft: 8, fontSize: 11, background: "none", border: "none", color: "var(--accent)", cursor: "pointer", padding: 0, textDecoration: "underline" },
+  historyRecord: { fontSize: 12, fontWeight: 600, color: "var(--text)", marginTop: 2 },
   todayTag: { fontSize: 11, color: "var(--accent)", border: "1px solid var(--accent)", borderRadius: 4, padding: "1px 6px" },
   statusBar: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "12px 24px 0", flexWrap: "wrap" },
   rightCluster: { display: "inline-flex", alignItems: "center", gap: 10, marginLeft: "auto", flexShrink: 0 },

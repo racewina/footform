@@ -3,12 +3,13 @@ import cors from "cors";
 import rateLimit from "express-rate-limit";
 import fixturesRouter from "./routes/fixtures.js";
 import analyzeRouter from "./routes/analyze.js";
-import predictRouter from "./routes/predict.js";
+import predictRouter, { warmTeamIndex } from "./routes/predict.js";
 import seoRouter from "./routes/seo.js";
 import telegramRouter from "./routes/telegram.js";
 import agentReportRouter from "./routes/agentReport.js";
 import { cacheStats } from "./services/cache.js";
-import { snapshotEnabled, loadSnapshot, saveSnapshot } from "./services/snapshot.js";
+import { waitUntil } from "@vercel/functions";
+import { loadSnapshot, saveSnapshot, claimOnce } from "./services/snapshot.js";
 
 const app = express();
 
@@ -90,11 +91,11 @@ app.use("/api", (req, res, next) => {
 // and save every freshly-built slate back for the next cold path.
 //
 // Runs AFTER the Cache-Control wrapper above so hits still get the right headers,
-// and no-ops entirely when the store isn't configured.
+// The store is Vercel's Runtime Cache (services/snapshot.js), so it survives deploys.
 const SNAPSHOT_PATHS = new Set(["/today", "/counts"]);
-const SNAPSHOT_TTL = 3 * 60 * 60; // ~3h: comfortably spans the 2-hourly warm cron
+const SNAPSHOT_TTL = 60 * 60; // 1h — the hourly warm cron rebuilds it from the league-day snapshots
 app.use("/api", async (req, res, next) => {
-  if (req.method !== "GET" || !SNAPSHOT_PATHS.has(req.path) || !snapshotEnabled()) return next();
+  if (req.method !== "GET" || !SNAPSHOT_PATHS.has(req.path)) return next();
 
   const key = `snap:${req.path}:${req.query.date || ""}:${req.query.tz || ""}`;
   const hit = await loadSnapshot(key).catch(() => null);
@@ -118,6 +119,27 @@ app.use("/api", async (req, res, next) => {
   next();
 });
 
+// Warm everything once per deployment, right after it goes live: the first request
+// any instance of a new deployment serves claims a marker in the shared store and
+// kicks off the full warm in the background (in the long-running agent function),
+// so the new deploy's edge cache fills before visitors find it cold.
+let deployWarmChecked = false;
+app.use((req, res, next) => {
+  const deployId = process.env.VERCEL_DEPLOYMENT_ID || process.env.VERCEL_GIT_COMMIT_SHA;
+  if (deployWarmChecked || !process.env.VERCEL || !deployId || req.path.startsWith("/api/cron/")) return next();
+  deployWarmChecked = true;
+  const base = `https://${req.headers.host}`;
+  waitUntil(
+    claimOnce(`deploy-warm:${deployId}`, 7 * 24 * 3600)
+      .then((mine) => mine && fetch(`${base}/api/cron/warm?bg=1`, {
+        headers: process.env.CRON_SECRET ? { authorization: `Bearer ${process.env.CRON_SECRET}` } : {},
+      }))
+      .then((r) => r && console.log(`[deploy-warm] ${deployId} triggered → ${r.status}`))
+      .catch((e) => console.warn(`[deploy-warm] ${e.message}`))
+  );
+  next();
+});
+
 app.use("/api", analyzeRouter);
 app.use("/api", predictRouter);
 app.use("/api", fixturesRouter);
@@ -138,73 +160,94 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-// Cache-warming trigger, hit by a Vercel Cron (see vercel.json `crons`). It
-// requests the heavy cross-league aggregates THROUGH the edge for the audience
-// timezone(s), today + tomorrow — so the edge/serverless caches stay hot and real
-// users never trigger the cold cross-league build. Tomorrow is warmed too so the
-// local-midnight date rollover is already built when it happens.
+// Cache warming: an hourly Vercel Cron (and once after every deploy, above) walks
+// every heavy section the way a visitor would, so the shared store, the edge and
+// the instances stay hot and nobody waits on a cold cross-league build. Runs in the
+// 800s agent function (vercel.json rewrite). ?bg=1 answers at once and warms in the
+// background (used by the post-deploy trigger).
 //
-// WARM_TZS (comma-separated IANA zones) defaults to America/Toronto. Set
-// CRON_SECRET in the Vercel project and the trigger requires Vercel's
-// `Authorization: Bearer <CRON_SECRET>` header; without it the endpoint is open
-// (harmless — it only warms caches — but setting the secret is recommended).
+// Requests carry a unique `_w` param so they skip the edge's stale copy and really
+// reach the origin, and they run ONE AT A TIME — each heavy build saturates the
+// upstream 450 req/min gate on its own. A day that comes back `partial` (still
+// filling in under /today's time budget) is re-requested until complete.
+//
+// WARM_TZS (comma-separated IANA zones) defaults to America/Toronto.
+const WARM_BUDGET_MS = 720000;
+async function runWarm(base) {
+  const tzs = (process.env.WARM_TZS || "America/Toronto").split(",").map((s) => s.trim()).filter(Boolean);
+  const ymdInTz = (tz, addDays) => new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date(Date.now() + addDays * 86400000));
+  const hourInTz = (tz) => Number(new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", hourCycle: "h23" }).format(new Date()));
+
+  const jobs = []; // [path, untilComplete]
+  for (const tz of tzs) {
+    const z = encodeURIComponent(tz);
+    const d0 = ymdInTz(tz, 0), d1 = ymdInTz(tz, 1), dm1 = ymdInTz(tz, -1);
+    jobs.push([`/api/today?date=${d0}&tz=${z}`, true], [`/api/counts?date=${d0}&tz=${z}`]);
+    // Daily slates freeze when first built, so don't freeze them in the small hours
+    // before the day's odds settle — from 06:00 local the warm builds them if no
+    // visitor has yet. (Europe Strongest has always been generated by the warm.)
+    jobs.push([`/api/europe-strongest?tz=${z}`]);
+    if (hourInTz(tz) >= 6) jobs.push([`/api/vip?tz=${z}`], [`/api/accumulators?tz=${z}`]);
+    jobs.push(
+      [`/api/results?date=${d0}&tz=${z}`],
+      [`/api/results?date=${dm1}&tz=${z}`],
+      [`/api/standouts?tz=${z}&from=${d0}&days=3`, true],
+      [`/api/euro-domestic?tz=${z}&from=${d0}&days=3`, true],
+      [`/api/today?date=${d1}&tz=${z}`, true],
+      [`/api/counts?date=${d1}&tz=${z}`],
+    );
+  }
+
+  const REQ_TIMEOUT_MS = Number(process.env.WARM_REQ_TIMEOUT_MS || 200000);
+  const started = Date.now();
+  const warmed = [];
+  for (const [path, untilComplete] of jobs) {
+    for (let attempt = 0; attempt < (untilComplete ? 4 : 1); attempt++) {
+      if (Date.now() - started > WARM_BUDGET_MS) { warmed.push({ path, status: "skipped (budget)" }); break; }
+      const t0 = Date.now();
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), REQ_TIMEOUT_MS);
+      let partial = false;
+      try {
+        const r = await fetch(`${base}${path}${path.includes("?") ? "&" : "?"}_w=${Date.now()}`, { signal: ac.signal });
+        const body = await r.json().catch(() => null);
+        partial = Boolean(body?.partial);
+        warmed.push({ path, status: r.status, ms: Date.now() - t0, ...(partial ? { partial: true } : {}) });
+      } catch {
+        warmed.push({ path, status: "error", ms: Date.now() - t0 });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!partial) break;
+    }
+  }
+  // /predict type-ahead team index (shared store, rebuilt daily) — built in-process.
+  const t0 = Date.now();
+  const teams = await warmTeamIndex().catch(() => "error");
+  warmed.push({ path: "predict team index", status: teams, ms: Date.now() - t0 });
+  const ms = Date.now() - started;
+  console.log(`[warm] ${warmed.length} requests in ${ms}ms: ${warmed.map((w) => `${w.path.split("?")[0]}=${w.status}/${w.ms}`).join(" ")}`);
+  return { warmed, ms };
+}
+
 app.get("/api/cron/warm", async (req, res) => {
   const secret = process.env.CRON_SECRET;
   if (secret && req.headers.authorization !== `Bearer ${secret}`) {
     return res.status(401).json({ error: "unauthorized" });
   }
-
-  const tzs = (process.env.WARM_TZS || "America/Toronto")
-    .split(",").map((s) => s.trim()).filter(Boolean);
   const host = req.headers.host || "";
   // Vercel always sets x-forwarded-proto (https in prod); fall back by host so a
   // local dev run (http://localhost) warms correctly too.
   const proto = req.headers["x-forwarded-proto"] || (host.startsWith("localhost") ? "http" : "https");
   const base = `${proto}://${host}`;
-  const ymdInTz = (tz, addDays) => {
-    const d = new Date(Date.now() + addDays * 86400000);
-    // en-CA formats as YYYY-MM-DD; timeZone buckets to that zone's local date.
-    return new Intl.DateTimeFormat("en-CA", {
-      timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
-    }).format(d);
-  };
-
-  const urls = [];
-  for (const tz of tzs) {
-    for (const addDays of [0, 1]) {
-      const q = `date=${ymdInTz(tz, addDays)}&tz=${encodeURIComponent(tz)}`;
-      urls.push(`${base}/api/today?${q}`);
-      urls.push(`${base}/api/counts?${q}`);
-      // Generate + freeze today's Europe Strongest slate early, so it captures the
-      // full upcoming European card before games kick off (not an empty evening slate).
-      if (addDays === 0) urls.push(`${base}/api/europe-strongest?${q}`);
-    }
-  }
-
-  // Warm SEQUENTIALLY, not concurrently. Each heavy /today build saturates the
-  // upstream 450 req/min rate gate on its own, so firing them in parallel makes
-  // them fight for slots and the whole cron overran maxDuration — leaving
-  // "tomorrow" perpetually cold. One at a time, a cold day is ~110-130s and the
-  // cheap /counts calls between them are ~1s, so today+tomorrow finish well
-  // inside the 300s function budget. A per-request timeout keeps one wedged
-  // build from starving the rest.
-  const REQ_TIMEOUT_MS = Number(process.env.WARM_REQ_TIMEOUT_MS || 200000);
-  const started = Date.now();
-  const warmed = [];
-  for (const u of urls) {
-    const ac = new AbortController();
-    const t = setTimeout(() => ac.abort(), REQ_TIMEOUT_MS);
-    try {
-      const r = await fetch(u, { signal: ac.signal });
-      warmed.push({ url: u, status: r.status });
-    } catch {
-      warmed.push({ url: u, status: "error" });
-    } finally {
-      clearTimeout(t);
-    }
-  }
   res.set("Cache-Control", "no-store");
-  res.json({ warmed, ms: Date.now() - started });
+  if (req.query.bg === "1") {
+    waitUntil(runWarm(base).catch((e) => console.error(`[warm] ${e.message}`)));
+    return res.status(202).json({ started: true });
+  }
+  res.json(await runWarm(base));
 });
 
 app.use((err, req, res, _next) => {

@@ -37,7 +37,7 @@ import { settleSlips, settleSingles, dayProfit } from "../services/roi.js";
 import { buildValueBets, bestBookOddsForLeg } from "../services/valuebets.js";
 import { oddsCandidates, bestInRange, oddsRangeLadder, filterByMarket } from "../services/oddsGenerator.js";
 import { buildEloModel } from "../services/elo.js";
-import { loadSnapshot, saveSnapshot } from "../services/snapshot.js";
+import { loadSnapshot, saveSnapshot, sharedGet, sharedSet } from "../services/snapshot.js";
 import { LEAGUES, LEAGUES_BY_ID, NO_BET_COUNTRIES, NO_BET_LEAGUES, continentFor } from "../data/leagues.js";
 import { parseQuery, CHAT_MARKETS, TOP_EUROPE_IDS, CONTINENT_OF_SCOPE, CUP_RX, normText } from "../services/chatbot.js";
 import { EUROPE_TOP5_IDS, EUROPE_OTHER_IDS } from "../data/botLeagues.js";
@@ -482,7 +482,7 @@ function formatDate(d, tz) {
 // missing, so a heavy day CONVERGES across a couple of quick reloads. TTL matches
 // the aggregate snapshot (live scores are overlaid client-side, so a few hours
 // of prediction staleness is fine).
-const LEAGUE_DAY_SNAP_TTL = 3 * 60 * 60;
+const LEAGUE_DAY_SNAP_TTL = 2 * 60 * 60; // the hourly warm cron refreshes expired leagues
 const leagueDaySnapKey = (leagueId, date, tz) => `snap:leagueday:${leagueId}:${date}:${tz || "server"}`;
 
 // A league-day from the in-memory cache or the persisted store WITHOUT building
@@ -616,7 +616,7 @@ async function buildLeagueResults(leagueId, targetDate, tz) {
   if (!league) return null;
 
   const cacheKey = `results:${leagueId}:${targetDate}:${tz || "server"}`;
-  const cached = cacheGet(cacheKey);
+  const cached = await sharedGet(cacheKey, TTL.FIXTURES);
   if (cached) return { ...cached, fromCache: true };
 
   const season = await getCurrentSeason(leagueId);
@@ -678,7 +678,7 @@ async function buildLeagueResults(leagueId, targetDate, tz) {
   const accuracy = graded.length ? summarizeAccuracy(graded) : null;
 
   const result = { league, date: targetDate, season: season.name, matches, accuracy };
-  cacheSet(cacheKey, result, TTL.FIXTURES);
+  sharedSet(cacheKey, result, resultsTtl(targetDate, tz));
   return { ...result, fromCache: false };
 }
 
@@ -691,7 +691,11 @@ async function buildLeagueDayAny(leagueId, targetDate, tz) {
   const today = formatDate(new Date(), tz);
   if (targetDate >= today) return buildLeagueDay(leagueId, targetDate, tz);
 
-  const r = await buildLeagueResults(leagueId, targetDate, tz);
+  return resultsAsDay(await buildLeagueResults(leagueId, targetDate, tz), targetDate);
+}
+
+// A graded results build in the matchday fixture shape (finished, scored, graded).
+function resultsAsDay(r, targetDate) {
   if (!r) return null;
   const fixtures = (r.matches || []).map((m) => ({
     id: m.id,
@@ -1046,14 +1050,15 @@ router.get("/results", async (req, res) => {
   const targetDate = req.query.date || formatDate(new Date(), tz);
 
   const cacheKey = `results-all:${targetDate}:${tz || "server"}`;
-  const cached = cacheGet(cacheKey);
+  const cached = await sharedGet(cacheKey, TTL.FIXTURES);
   if (cached) return res.json({ ...cached, fromCache: true });
 
   try {
+    const ids = await activeLeagueIds(targetDate, tz);
     const groups = await Promise.all(
-      LEAGUES.map((l) =>
-        buildLeagueResults(l.id, targetDate, tz).catch((e) => {
-          console.error(`[results-all] ${l.id}: ${e.message}`);
+      ids.map((id) =>
+        buildLeagueResults(id, targetDate, tz).catch((e) => {
+          console.error(`[results-all] ${id}: ${e.message}`);
           return null;
         })
       )
@@ -1069,7 +1074,7 @@ router.get("/results", async (req, res) => {
     const accuracy = allGrades.length ? summarizeAccuracy(allGrades) : null;
 
     const result = { date: targetDate, totalMatches, accuracy, leagues };
-    cacheSet(cacheKey, result, TTL.FIXTURES);
+    sharedSet(cacheKey, result, resultsTtl(targetDate, tz));
     res.json({ ...result, fromCache: false });
   } catch (err) {
     console.error(`[results-all] ${err.message}`);
@@ -1212,6 +1217,45 @@ async function fixturesOnDateCached(date) {
 // /today, each extended with `decorate(fx)`. Progressive under a time budget like
 // /today: league-days not reached in time count as `pending` (→ partial, the client
 // polls) and are served from the store/cache on the next request.
+// Past-deadline peek for any date: a past day reads the shared graded-results build.
+async function peekLeagueDayAny(leagueId, targetDate, tz) {
+  if (targetDate >= formatDate(new Date(), tz)) return peekLeagueDay(leagueId, targetDate, tz);
+  const r = await sharedGet(`results:${leagueId}:${targetDate}:${tz || "server"}`, TTL.FIXTURES);
+  return r ? resultsAsDay(r, targetDate) : null;
+}
+
+// Windowed sections (Standout Teams, Europe → Domestic) page back up to this far.
+const WINDOW_HISTORY_DAYS = 90;
+function windowFromQuery(q, tz) {
+  const today = formatDate(new Date(), tz);
+  const [y, mo, d] = today.split("-").map(Number);
+  const floor = new Date(Date.UTC(y, mo - 1, d - WINDOW_HISTORY_DAYS)).toISOString().slice(0, 10);
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(q || "") && q >= floor ? q : today;
+  return { from, today };
+}
+// A window that ended before today is history: final, so it can be kept a day.
+const windowTtl = (to, today) => (to < today ? 24 * 3600 : TTL.FIXTURES);
+
+// How the featured sides did in a window's finished games: W-D-L (for the sides
+// `isFeatured` picks), plus the model's match-winner hit rate on those games.
+function windowRecord(leagues, isFeatured) {
+  const rec = { played: 0, W: 0, D: 0, L: 0, winnerHits: 0, winnerTotal: 0 };
+  for (const g of leagues) {
+    for (const fx of g.fixtures) {
+      if (fx.status !== "finished" || fx.homeScore == null || fx.awayScore == null) continue;
+      rec.played++;
+      for (const side of ["home", "away"]) {
+        if (!isFeatured(fx, side)) continue;
+        const [f, a] = side === "home" ? [fx.homeScore, fx.awayScore] : [fx.awayScore, fx.homeScore];
+        rec[f > a ? "W" : f === a ? "D" : "L"]++;
+      }
+      const w = fx.grade?.grades?.winner;
+      if (w) { rec.winnerTotal++; if (w.hit) rec.winnerHits++; }
+    }
+  }
+  return rec.played ? rec : null;
+}
+
 async function buildPickedFixtures(wanted, tz, decorate) {
   const localDate = (f) => formatDate(new Date(f.startTimestamp * 1000), tz);
   const jobs = [...new Set([...wanted.values()].map((f) => `${f.leagueId}|${localDate(f)}`))].map((k) => k.split("|"));
@@ -1223,7 +1267,7 @@ async function buildPickedFixtures(wanted, tz, decorate) {
     while (cursor < jobs.length) {
       const [lid, d] = jobs[cursor++];
       try {
-        const g = Date.now() < deadline ? await buildLeagueDay(lid, d, tz) : await peekLeagueDay(lid, d, tz);
+        const g = Date.now() < deadline ? await buildLeagueDayAny(lid, d, tz) : await peekLeagueDayAny(lid, d, tz);
         if (!g) { pending++; continue; }
         for (const fx of g.fixtures || []) {
           if (!wanted.has(String(fx.id))) continue;
@@ -1245,14 +1289,13 @@ async function buildPickedFixtures(wanted, tz, decorate) {
 
 router.get("/euro-domestic", async (req, res) => {
   const tz = req.query.tz;
-  const today = formatDate(new Date(), tz);
-  const from = /^\d{4}-\d{2}-\d{2}$/.test(req.query.from || "") && req.query.from >= today ? req.query.from : today;
+  const { from, today } = windowFromQuery(req.query.from, tz);
   const days = Math.min(7, Math.max(1, Number(req.query.days) || 3));
   const shiftN = (ymd, n) => { const [y, mo, d] = ymd.split("-").map(Number); const dt = new Date(Date.UTC(y, mo - 1, d)); dt.setUTCDate(dt.getUTCDate() + n); return dt.toISOString().slice(0, 10); };
   const to = shiftN(from, days - 1);
 
   const cacheKey = `euro-domestic:${from}:${days}:${tz || "server"}`;
-  const cached = cacheGet(cacheKey);
+  const cached = await sharedGet(cacheKey, TTL.FIXTURES);
   if (cached) return res.json({ ...cached, fromCache: true });
 
   try {
@@ -1301,7 +1344,8 @@ router.get("/euro-domestic", async (req, res) => {
       if (!lg || NON_DOMESTIC.has(lid) || CUP_RX.test(lg.name) || lg.friendly) continue;
       const d = localDate(f);
       if (d < from || d > to) continue;
-      if (f.status === "finished" && f.startTimestamp < nowSec - 3 * 3600) continue;
+      // Live windows drop long-finished games; a past window (history) keeps them.
+      if (from >= today && f.status === "finished" && f.startTimestamp < nowSec - 3 * 3600) continue;
       for (const id of [f.homeId, f.awayId]) {
         if (id && nearOf(id, f)) { wanted.set(String(f.id), f); clubsWithMatch.add(id); }
       }
@@ -1335,9 +1379,10 @@ router.get("/euro-domestic", async (req, res) => {
     const result = {
       date: from, from, to, days, nearDays: EURO_NEAR_DAYS,
       teams: clubs.size, withMatch: clubsWithMatch.size, missing: [...new Set(missing)].sort(),
-      totalMatches, leagues, partial, pending,
+      totalMatches, leagues, partial, pending, history: to < today,
+      record: windowRecord(leagues, (fx, side) => Boolean(fx.euro?.[side])),
     };
-    if (!partial) cacheSet(cacheKey, result, TTL.FIXTURES);
+    if (!partial) sharedSet(cacheKey, result, windowTtl(to, today));
     res.json({ ...result, fromCache: false });
   } catch (err) {
     console.error(`[euro-domestic] ${err.message}`);
@@ -1498,15 +1543,14 @@ function seasonTagger(st) {
 // that window (any competition we cover), with the standout side(s) tagged.
 router.get("/standouts", async (req, res) => {
   const tz = req.query.tz;
-  const today = formatDate(new Date(), tz);
-  const from = /^\d{4}-\d{2}-\d{2}$/.test(req.query.from || "") && req.query.from >= today ? req.query.from : today;
+  const { from, today } = windowFromQuery(req.query.from, tz);
   const days = Math.min(7, Math.max(1, Number(req.query.days) || 3));
   const shiftN = (ymd, n) => { const [y, mo, d] = ymd.split("-").map(Number); const dt = new Date(Date.UTC(y, mo - 1, d)); dt.setUTCDate(dt.getUTCDate() + n); return dt.toISOString().slice(0, 10); };
   const windowDates = Array.from({ length: days }, (_, i) => shiftN(from, i));
   const to = windowDates[windowDates.length - 1];
 
   const cacheKey = `standouts:${from}:${days}:${tz || "server"}`;
-  const cached = cacheGet(cacheKey);
+  const cached = await sharedGet(cacheKey, TTL.FIXTURES);
   if (cached) return res.json({ ...cached, fromCache: true });
 
   try {
@@ -1521,8 +1565,9 @@ router.get("/standouts", async (req, res) => {
       if (!byTeam.has(f.homeId) && !byTeam.has(f.awayId)) continue;
       const d = formatDate(new Date(f.startTimestamp * 1000), tz);
       if (d < from || d > to) continue;
-      // Today: keep what's still to come or in play; drop long-finished games.
-      if (f.status === "finished" && f.startTimestamp < nowSec - 3 * 3600) continue;
+      // Live windows keep what's still to come or in play (drop long-finished
+      // games); a past window (history) keeps everything.
+      if (from >= today && f.status === "finished" && f.startTimestamp < nowSec - 3 * 3600) continue;
       wanted.set(String(f.id), f);
     }
     const tag = seasonTagger(st);
@@ -1534,8 +1579,15 @@ router.get("/standouts", async (req, res) => {
     const result = {
       date: from, from, to, days, standouts: st.teams.length, inForm: (st.inForm || []).length, leaguesScanned: st.leagues,
       bars: { standout: STANDOUT_BARS, elite: ELITE_BARS }, totalMatches, leagues, partial, pending,
+      history: to < today,
+      // Featured = a ranked standout or an in-form side (every card carries a season
+      // line, so the tag alone doesn't mean the team is one of the section's).
+      record: windowRecord(leagues, (fx, side) => {
+        const t = fx.standout?.[side];
+        return Boolean(t && (t.rank != null || t.hot?.clears));
+      }),
     };
-    if (!partial) cacheSet(cacheKey, result, TTL.FIXTURES);
+    if (!partial) sharedSet(cacheKey, result, windowTtl(to, today));
     res.json({ ...result, fromCache: false });
   } catch (err) {
     console.error(`[standouts] ${err.message}`);
@@ -1551,16 +1603,16 @@ router.get("/accumulators", async (req, res) => {
   const targetDate = req.query.date || formatDate(new Date(), tz);
 
   const cacheKey = `acca:${targetDate}:${tz || "server"}`;
-  const cached = cacheGet(cacheKey);
+  const cached = await sharedGet(cacheKey, TTL.SLATE);
   if (cached) return res.json({ ...cached, fromCache: true });
 
   try {
     // buildLeagueDay is cached per league-day, so this reuses anything the
     // /today view already fetched.
     const groups = await Promise.all(
-      LEAGUES.map((l) =>
-        buildLeagueDay(l.id, targetDate, tz).catch((e) => {
-          console.error(`[acca] ${l.id}: ${e.message}`);
+      (await activeLeagueIds(targetDate, tz)).map((id) =>
+        buildLeagueDay(id, targetDate, tz).catch((e) => {
+          console.error(`[acca] ${id}: ${e.message}`);
           return null;
         })
       )
@@ -1575,7 +1627,7 @@ router.get("/accumulators", async (req, res) => {
     await attachBookOddsToSlips(slips, leagues);
 
     const result = { date: targetDate, totalMatches, slips };
-    cacheSet(cacheKey, result, TTL.SLATE); // freeze the day's slate (see cache.js)
+    sharedSet(cacheKey, result, TTL.SLATE); // freeze the day's slate, shared by every instance
     res.json({ ...result, fromCache: false });
   } catch (err) {
     console.error(`[acca] ${err.message}`);
@@ -1630,15 +1682,15 @@ router.get("/vip", async (req, res) => {
   const targetDate = req.query.date || formatDate(new Date(), tz);
 
   const cacheKey = `vip:${targetDate}:${tz || "server"}`;
-  const cached = cacheGet(cacheKey);
+  const cached = await sharedGet(cacheKey, TTL.SLATE);
   if (cached) return res.json({ ...cached, fromCache: true });
 
   try {
     // Reuses the per-league-day cache shared with /today and /accumulators.
     const groups = await Promise.all(
-      LEAGUES.map((l) =>
-        buildLeagueDay(l.id, targetDate, tz).catch((e) => {
-          console.error(`[vip] ${l.id}: ${e.message}`);
+      (await activeLeagueIds(targetDate, tz)).map((id) =>
+        buildLeagueDay(id, targetDate, tz).catch((e) => {
+          console.error(`[vip] ${id}: ${e.message}`);
           return null;
         })
       )
@@ -1695,7 +1747,7 @@ router.get("/vip", async (req, res) => {
     await attachBookOddsToSlips(southAmerica, saLeagues);
 
     const result = { date: targetDate, totalMatches, featured, southAmerica, slips };
-    cacheSet(cacheKey, result, TTL.SLATE); // freeze the day's slate (see cache.js)
+    sharedSet(cacheKey, result, TTL.SLATE); // freeze the day's slate, shared by every instance
     res.json({ ...result, fromCache: false });
   } catch (err) {
     console.error(`[vip] ${err.message}`);
@@ -2882,6 +2934,19 @@ async function leaguesPlayedOn(targetDate, tz, status) {
   return [...ids];
 }
 
+// Leagues with a match on the date — what the cross-league slates actually need to
+// build (building the ~100 idle leagues was most of VIP's 60s cold build). Falls
+// back to every league if the date probe came back empty (an API blip must never
+// freeze an empty slate).
+async function activeLeagueIds(targetDate, tz) {
+  const ids = await leaguesPlayedOn(targetDate, tz).catch(() => []);
+  return ids.length ? ids : LEAGUES.map((l) => String(l.id));
+}
+
+// Graded results: a past day is final (keep a week); today still fills in as games
+// finish (20 min).
+const resultsTtl = (targetDate, tz) => (targetDate < formatDate(new Date(), tz) ? 7 * 24 * 3600 : 20 * 60);
+
 
 router.get("/blend-bets", async (req, res) => {
   if (String(req.get("x-odds-pass") || req.query.pass || "") !== ODDS_GEN_PASS) {
@@ -2901,7 +2966,7 @@ router.get("/blend-bets", async (req, res) => {
     : [{ lo: 3, hi: 5 }, { lo: 7, hi: 10 }];
 
   const cacheKey = `blend-bets:${scope}:${band}:${targetDate}:${tz || "server"}`;
-  const cached = cacheGet(cacheKey);
+  const cached = await sharedGet(cacheKey, TTL.SLATE);
   if (cached) return res.json({ ...cached, fromCache: true });
 
   try {
@@ -2923,7 +2988,7 @@ router.get("/blend-bets", async (req, res) => {
     const pool = await buildBlendPool(leagues, { includeFinished: true });
     const slips = TIERS.map((t) => buildBookAccumulator(pool, t.lo, t.hi));
     const result = { date: targetDate, poolSize: pool.length, slips };
-    cacheSet(cacheKey, result, TTL.SLATE);
+    sharedSet(cacheKey, result, TTL.SLATE);
     res.json({ ...result, fromCache: false });
   } catch (err) {
     console.error(`[blend-bets] ${err.message}`);
@@ -2946,7 +3011,7 @@ router.get("/team-2plus", async (req, res) => {
   const TIERS = [{ lo: 10, hi: 15 }, { lo: 15, hi: 50 }];
 
   const cacheKey = `team-2plus:${scope}:${targetDate}:${tz || "server"}`;
-  const cached = cacheGet(cacheKey);
+  const cached = await sharedGet(cacheKey, TTL.SLATE);
   if (cached) return res.json({ ...cached, fromCache: true });
 
   try {
@@ -2963,7 +3028,7 @@ router.get("/team-2plus", async (req, res) => {
     const pool = await buildTeam2PlusPool(leagues, { includeFinished: true });
     const slips = TIERS.map((t) => buildBookAccumulator(pool, t.lo, t.hi, { fill: true }));
     const result = { date: targetDate, poolSize: pool.length, slips };
-    cacheSet(cacheKey, result, TTL.SLATE);
+    sharedSet(cacheKey, result, TTL.SLATE);
     res.json({ ...result, fromCache: false });
   } catch (err) {
     console.error(`[team-2plus] ${err.message}`);
@@ -3119,7 +3184,7 @@ router.get("/europe-strongest", async (req, res) => {
   const includeFinished = req.query.includeFinished === "1" || req.query.finished === "1";
 
   const cacheKey = `europe-strongest:${includeFinished ? "rec" : "live"}:${targetDate}:${tz || "server"}`;
-  const cached = cacheGet(cacheKey);
+  const cached = await sharedGet(cacheKey, TTL.SLATE);
   if (cached) return res.json({ ...cached, fromCache: true });
 
   try {
@@ -3208,7 +3273,7 @@ router.get("/europe-strongest", async (req, res) => {
       leaguesScanned: leagues.length,
       categories,
     };
-    cacheSet(cacheKey, result, TTL.SLATE); // freeze the day's pool (see cache.js)
+    sharedSet(cacheKey, result, TTL.SLATE); // freeze the day's pool, shared by every instance
     res.json({ ...result, fromCache: false });
   } catch (err) {
     console.error(`[europe-strongest] ${err.message}`);
