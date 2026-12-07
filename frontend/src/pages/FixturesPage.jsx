@@ -167,11 +167,8 @@ const WINDOWS = [
   { key: "12", label: "Next 12h" },
 ];
 
-// Label a kickoff-hour bucket, e.g. 6 → "6–7 AM".
-const hourLabel = (h) => {
-  const f = (x) => `${x % 12 === 0 ? 12 : x % 12} ${x < 12 ? "AM" : "PM"}`;
-  return `${f(h)}–${f((h + 1) % 24)}`;
-};
+// Kick-off hour chip, e.g. 6 → "6 AM" (= matches starting 6:00–6:59).
+const hourLabel = (h) => `${h % 12 === 0 ? 12 : h % 12} ${h < 12 ? "AM" : "PM"}`;
 
 // Status segments for the "Live / Upcoming / Finished" filter on busy days.
 const STATUS_SEGMENTS = [
@@ -226,14 +223,20 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
   const [hourFilter, setHourFilter] = useState("all");     // "all" | 0..23 — kickoff-hour bucket
   // Multi-select: an array of league ids. Empty = all leagues.
   const [leagueFilter, setLeagueFilter] = useState([]);
-  const [leagueMenuOpen, setLeagueMenuOpen] = useState(false);
+  // Kick-off / within / region / league filters live in one Filters panel (a
+  // bottom sheet on phones, a dropdown on wider screens) so the first screen
+  // shows matches, not filter chrome.
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [continentFilter, setContinentFilter] = useState("all"); // Today view only
-  // The model disclaimer is always available but collapses behind an ⓘ on phones,
-  // where the 3-line block otherwise pushed the first match card below the fold.
-  // Default open on wide screens, closed on narrow ones.
-  const [noteOpen, setNoteOpen] = useState(
-    () => !(typeof window !== "undefined" && window.matchMedia?.("(max-width: 600px)").matches)
-  );
+  // The model disclaimer sits behind the ⓘ by the date (and as a one-line footer
+  // under the list) instead of a 3-line block above every list.
+  const [noteOpen, setNoteOpen] = useState(false);
+  useEffect(() => {
+    if (!filtersOpen) return undefined;
+    const onKey = (e) => { if (e.key === "Escape") setFiltersOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [filtersOpen]);
   const toggleLeague = (id) =>
     setLeagueFilter((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
   const dateInputRef = useRef(null);
@@ -253,7 +256,7 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
   const winEnd = (() => { const d = new Date(winStart); d.setDate(d.getDate() + STANDOUT_WINDOW - 1); return d; })();
   const winStr = ymd(winStart);
   // Each windowed section starts on the next 3 days.
-  useEffect(() => { setWinOffset(0); setHourFilter("all"); }, [leagueId]);
+  useEffect(() => { setWinOffset(0); setHourFilter("all"); setFiltersOpen(false); }, [leagueId]);
   const multiDay = isEuroDom || isStandouts;
   const isToday = !multiDay && dateStr === ymd(startOfToday());
   const isTodayView = leagueId === "today" || multiDay;
@@ -370,8 +373,15 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
     && (!isStandouts || standoutFilter === "all"
       || (standoutFilter === "elite" && (fx.standout?.home?.elite || fx.standout?.away?.elite))
       || (standoutFilter === "hot" && (fx.standout?.home?.hot?.clears || fx.standout?.away?.hot?.clears)));
+  // Only hours that have a match in the chosen region/leagues (the picked hour
+  // stays listed so it can be switched off).
   const hourBuckets = isTodayView
-    ? [...new Set(groups.flatMap((g) => g.fixtures.map(kickoffHour)).filter((h) => h != null))].sort((a, b) => a - b)
+    ? [...new Set([
+        ...groups
+          .filter((g) => matchesContinent(g.league) && (!leagueFilter.length || leagueFilter.includes(String(g.league.id))))
+          .flatMap((g) => g.fixtures.map(kickoffHour)),
+        ...(hourFilter !== "all" ? [Number(hourFilter)] : []),
+      ].filter((h) => h != null))].sort((a, b) => a - b)
     : [];
   const passHour = (fx) => !isTodayView || hourFilter === "all" || kickoffHour(fx) === Number(hourFilter);
 
@@ -424,16 +434,15 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
         .sort((a, b) => leagueLabel(a).localeCompare(leagueLabel(b)))
     : [];
 
-  // Summary label for the multi-select button.
-  const leagueSummary =
-    leagueFilter.length === 0
-      ? "All leagues"
-      : leagueFilter.length === 1
-        ? (() => {
-            const l = dayLeagues.find((x) => x.id === leagueFilter[0]);
-            return l ? leagueLabel(l) : "1 league";
-          })()
-        : `${leagueFilter.length} leagues`;
+  // Filters panel: which sections apply to this view, and how many are set
+  // (the badge on the Filters button, so an active filter is never forgotten).
+  const showHourFilter = isTodayView && (hourBuckets.length > 1 || hourFilter !== "all");
+  const showRegionFilter = isTodayView && continentsInView.length > 1;
+  const showLeagueFilter = isTodayView && dayLeagues.length > 1;
+  const hasFilterPanel = showHourFilter || isToday || showRegionFilter || showLeagueFilter;
+  const activeFilterCount = (hourFilter !== "all" ? 1 : 0) + (isToday && withinFilter !== "all" ? 1 : 0)
+    + (continentFilter !== "all" ? 1 : 0) + (leagueFilter.length ? 1 : 0);
+  const resetFilters = () => { setHourFilter("all"); setWithinFilter("all"); setContinentFilter("all"); setLeagueFilter([]); };
 
   // The cross-league "today" view reads best as one time-ordered list rather
   // than league-by-league. Flatten every group into a single stream, carrying
@@ -573,7 +582,7 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
 
       {!showLoading && !isError && totalFixtures > 0 && (
         <div className="ff-statusbar" style={styles.statusBar}>
-          <div style={styles.segGroup} role="tablist" aria-label="Filter by match status">
+          <div className="ff-seggroup" style={styles.segGroup} role="tablist" aria-label="Filter by match status">
             {STATUS_SEGMENTS.map((s) => {
               const count = statusCounts[s.key];
               const disabled = s.key !== "all" && count === 0;
@@ -586,6 +595,7 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
                   aria-selected={active}
                   disabled={disabled}
                   onClick={() => setStatusFilter(s.key)}
+                  className="ff-segbtn"
                   style={{
                     ...styles.segBtn,
                     ...(active ? (isLive ? styles.segBtnLiveActive : styles.segBtnActive) : {}),
@@ -599,55 +609,80 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
               );
             })}
           </div>
-          <div style={styles.rightCluster}>
-            {isTodayView && hourBuckets.length > 1 && (
-              <label style={styles.withinField}>
-                <span style={styles.withinLabel}>{multiDay ? "Day" : "Kick-off"}</span>
-                <select style={styles.withinSelect} value={hourFilter} onChange={(e) => setHourFilter(e.target.value)}>
-                  <option value="all">{multiDay ? "Any day" : "Any time"}</option>
-                  {hourBuckets.map((h) => <option key={h} value={h}>{bucketLabel(h)}</option>)}
-                </select>
-              </label>
-            )}
-            {isToday && (
-              <label style={styles.withinField}>
-                <span style={styles.withinLabel}>Within</span>
-                <select style={styles.withinSelect} value={withinFilter} onChange={(e) => setWithinFilter(e.target.value)}>
-                  {WINDOWS.map((w) => <option key={w.key} value={w.key}>{w.label}</option>)}
-                </select>
-              </label>
-            )}
-            {isTodayView && dayLeagues.length > 1 && (
-              <div style={styles.leagueWrap}>
-                <button
-                  style={styles.leagueSelect}
-                  onClick={() => setLeagueMenuOpen((o) => !o)}
-                  aria-haspopup="listbox"
-                  aria-expanded={leagueMenuOpen}
-                >
-                  <span style={styles.leagueSelectText}>{leagueSummary}</span>
-                  <span style={styles.leagueCaret}>▾</span>
-                </button>
-                {leagueMenuOpen && (
-                  <>
-                    <div style={styles.menuOverlay} onClick={() => setLeagueMenuOpen(false)} />
-                    <div style={styles.leagueMenu} role="listbox">
-                      <label style={styles.menuItem}>
-                        <input type="checkbox" checked={leagueFilter.length === 0} onChange={() => setLeagueFilter([])} />
-                        <span>All leagues</span>
-                      </label>
-                      {dayLeagues.map((l) => (
-                        <label key={l.id} style={styles.menuItem}>
-                          <input type="checkbox" checked={leagueFilter.includes(l.id)} onChange={() => toggleLeague(l.id)} />
-                          <span>{l.flag} {leagueLabel(l)}</span>
-                        </label>
+          {hasFilterPanel && (
+            <button
+              className="ff-filtersbtn"
+              style={{ ...styles.filtersBtn, ...(activeFilterCount ? styles.filtersBtnOn : {}) }}
+              onClick={() => setFiltersOpen((o) => !o)}
+              aria-haspopup="dialog"
+              aria-expanded={filtersOpen}
+              aria-label={activeFilterCount ? `Filters (${activeFilterCount} on)` : "Filters"}
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" style={{ flexShrink: 0 }}>
+                <path d="M2 3.5h12M4.5 8h7M6.5 12.5h3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" fill="none" />
+              </svg>
+              <span className="ff-filterstext">Filters</span>
+              {activeFilterCount > 0 && <span style={styles.filtersBadge}>{activeFilterCount}</span>}
+            </button>
+          )}
+          {filtersOpen && hasFilterPanel && (
+            <>
+              <div className="ff-sheetscrim" style={styles.sheetScrim} onClick={() => setFiltersOpen(false)} />
+              <div className="ff-sheet" style={styles.sheet} role="dialog" aria-label="Filters">
+                <div style={styles.sheetHead}>
+                  <span style={styles.sheetTitle}>Filters</span>
+                  {activeFilterCount > 0 && <button style={styles.sheetReset} onClick={resetFilters}>Reset</button>}
+                  <button style={styles.sheetClose} onClick={() => setFiltersOpen(false)} aria-label="Close filters">✕</button>
+                </div>
+                <div style={styles.sheetBody}>
+                  {isToday && (
+                    <FilterSection label="Within">
+                      {WINDOWS.map((w) => (
+                        <SheetChip key={w.key} on={withinFilter === w.key} onClick={() => setWithinFilter(w.key)}>{w.label}</SheetChip>
                       ))}
-                    </div>
-                  </>
-                )}
+                    </FilterSection>
+                  )}
+                  {showHourFilter && (
+                    <FilterSection label={multiDay ? "Day" : "Kick-off"}>
+                      <SheetChip on={hourFilter === "all"} onClick={() => setHourFilter("all")}>{multiDay ? "Any day" : "Any time"}</SheetChip>
+                      {hourBuckets.map((h) => (
+                        <SheetChip key={h} on={String(hourFilter) === String(h)} onClick={() => setHourFilter(String(h))}>{bucketLabel(h)}</SheetChip>
+                      ))}
+                    </FilterSection>
+                  )}
+                  {showRegionFilter && (
+                    <FilterSection label="Region">
+                      <SheetChip on={continentFilter === "all"} onClick={() => { setContinentFilter("all"); setLeagueFilter([]); }}>All</SheetChip>
+                      {continentsInView.map((c) => (
+                        <SheetChip key={c} on={continentFilter === c} onClick={() => { setContinentFilter(c); setLeagueFilter([]); }}>{c}</SheetChip>
+                      ))}
+                    </FilterSection>
+                  )}
+                  {showLeagueFilter && (
+                    <FilterSection label={`Leagues${leagueFilter.length ? ` · ${leagueFilter.length} picked` : ""}`} column>
+                      <div style={styles.sheetLeagues}>
+                        <label style={styles.menuItem}>
+                          <input type="checkbox" checked={leagueFilter.length === 0} onChange={() => setLeagueFilter([])} />
+                          <span>All leagues</span>
+                        </label>
+                        {dayLeagues.map((l) => (
+                          <label key={l.id} style={styles.menuItem}>
+                            <input type="checkbox" checked={leagueFilter.includes(l.id)} onChange={() => toggleLeague(l.id)} />
+                            <span style={styles.menuItemText}>{l.flag} {leagueLabel(l)}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </FilterSection>
+                  )}
+                </div>
+                <div style={styles.sheetFoot}>
+                  <button style={styles.sheetDone} onClick={() => setFiltersOpen(false)}>
+                    Show {statusCounts[effStatus]} {statusCounts[effStatus] === 1 ? "match" : "matches"}
+                  </button>
+                </div>
               </div>
-            )}
-          </div>
+            </>
+          )}
         </div>
       )}
 
@@ -692,26 +727,6 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
               onClick={() => { setCompFilter(key); setLeagueFilter([]); }}
             >
               {name}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {!showLoading && !isError && totalFixtures > 0 && isTodayView && continentsInView.length > 1 && (
-        <div className="ff-continentbar" style={styles.continentBar}>
-          <button
-            style={{ ...styles.contChip, ...(continentFilter === "all" ? styles.contChipActive : {}) }}
-            onClick={() => { setContinentFilter("all"); setLeagueFilter([]); }}
-          >
-            All
-          </button>
-          {continentsInView.map((c) => (
-            <button
-              key={c}
-              style={{ ...styles.contChip, ...(continentFilter === c ? styles.contChipActive : {}) }}
-              onClick={() => { setContinentFilter(c); setLeagueFilter([]); }}
-            >
-              {c}
             </button>
           ))}
         </div>
@@ -812,9 +827,14 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
                 : isTodayView
                 ? "No matches scheduled across any league on this date."
                 : "No fixtures on this date."
-              : leagueFilter.length
-                ? "No matches for the selected leagues and filter on this date."
+              : activeFilterCount
+                ? "No matches for these filters."
                 : "No matches meet this prediction filter."}
+            {totalFixtures > 0 && activeFilterCount > 0 && (
+              <>
+                {" "}<button style={styles.listFootLink} onClick={resetFilters}>Clear filters</button>
+              </>
+            )}
           </p>
         )}
         {!showLoading && !isError && isTodayView &&
@@ -852,8 +872,32 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
             ))}
           </div>
         ))}
+        {!showLoading && !isError && visibleCount > 0 && (
+          <p style={styles.listFoot}>
+            Predictions come from our in-house model, refreshed continuously with the latest
+            data, and may update up to 30&nbsp;minutes before kickoff as team news comes in.
+            Estimates only — not betting advice.
+          </p>
+        )}
       </div>
     </div>
+  );
+}
+
+function FilterSection({ label, column, children }) {
+  return (
+    <div style={styles.sheetSection}>
+      <div style={styles.sheetLabel}>{label}</div>
+      <div style={column ? undefined : styles.sheetChips}>{children}</div>
+    </div>
+  );
+}
+
+function SheetChip({ on, onClick, children }) {
+  return (
+    <button style={{ ...styles.contChip, ...(on ? styles.contChipActive : {}) }} onClick={onClick} aria-pressed={on}>
+      {children}
+    </button>
   );
 }
 
@@ -1527,12 +1571,27 @@ const styles = {
   backToNow: { marginLeft: 8, fontSize: 11, background: "none", border: "none", color: "var(--accent)", cursor: "pointer", padding: 0, textDecoration: "underline" },
   historyRecord: { fontSize: 12, fontWeight: 600, color: "var(--text)", marginTop: 2 },
   todayTag: { fontSize: 11, color: "var(--accent)", border: "1px solid var(--accent)", borderRadius: 4, padding: "1px 6px" },
-  statusBar: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "12px 24px 0", flexWrap: "wrap" },
-  rightCluster: { display: "inline-flex", alignItems: "center", gap: 10, marginLeft: "auto", flexShrink: 0 },
-  withinField: { display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 },
-  withinLabel: { fontSize: 11, color: "var(--text3)", textTransform: "uppercase", letterSpacing: 0.4 },
-  withinSelect: { background: "var(--bg2)", color: "var(--text)", border: "1px solid var(--border)", borderRadius: 8, padding: "6px 10px", fontSize: 13 },
-  segGroup: { display: "inline-flex", background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 10, padding: 3, gap: 2, maxWidth: "100%", overflowX: "auto" },
+  statusBar: { position: "relative", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "12px 24px 0" },
+  filtersBtn: { position: "relative", display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0, fontSize: 13, fontWeight: 600, color: "var(--text2)", background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 10, padding: "7px 12px", cursor: "pointer" },
+  filtersBtnOn: { color: "var(--accent)", border: "1px solid var(--accent)" },
+  filtersBadge: { minWidth: 18, height: 18, borderRadius: 9, background: "var(--accent)", color: "#04121f", fontSize: 11, fontWeight: 700, display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 5px" },
+  sheetScrim: { position: "fixed", inset: 0, zIndex: 40 },
+  sheet: { position: "absolute", top: "calc(100% + 6px)", right: 24, zIndex: 41, width: 360, maxHeight: "min(70vh, 560px)", display: "flex", flexDirection: "column", background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 12, boxShadow: "0 12px 32px rgba(0,0,0,0.5)" },
+  sheetHead: { display: "flex", alignItems: "center", gap: 10, padding: "12px 14px 8px", borderBottom: "1px solid var(--border)" },
+  sheetTitle: { fontSize: 15, fontWeight: 700, color: "var(--text)", marginRight: "auto" },
+  sheetReset: { fontSize: 13, color: "var(--accent)", background: "none", border: "none", cursor: "pointer", padding: "4px 6px" },
+  sheetClose: { fontSize: 14, color: "var(--text3)", background: "none", border: "none", cursor: "pointer", padding: "4px 6px" },
+  sheetBody: { overflowY: "auto", padding: "4px 14px 8px", flex: 1, minHeight: 0 },
+  sheetSection: { padding: "10px 0", borderBottom: "1px solid var(--border)" },
+  sheetLabel: { fontSize: 11, color: "var(--text3)", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 8 },
+  sheetChips: { display: "flex", flexWrap: "wrap", gap: 6 },
+  sheetLeagues: { maxHeight: 240, overflowY: "auto", margin: "0 -8px" },
+  menuItemText: { overflow: "hidden", textOverflow: "ellipsis" },
+  sheetFoot: { padding: "10px 14px 12px", borderTop: "1px solid var(--border)" },
+  sheetDone: { width: "100%", fontSize: 14, fontWeight: 700, color: "#04121f", background: "var(--accent)", border: "none", borderRadius: 10, padding: "10px 12px", cursor: "pointer" },
+  listFoot: { fontSize: 12, color: "var(--text3)", textAlign: "center", padding: "4px 12px 8px", margin: 0, lineHeight: 1.45 },
+  listFootLink: { fontSize: 12, color: "var(--accent)", background: "none", border: "none", padding: 0, cursor: "pointer", textDecoration: "underline" },
+  segGroup: { display: "inline-flex", minWidth: 0, background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 10, padding: 3, gap: 2, maxWidth: "100%", overflowX: "auto" },
   segBtn: { display: "inline-flex", alignItems: "center", gap: 6, padding: "6px 13px", borderRadius: 7, fontSize: 13, fontWeight: 600, color: "var(--text3)", background: "transparent", transition: "background 150ms ease, color 150ms ease", whiteSpace: "nowrap", cursor: "pointer" },
   segBtnActive: { background: "var(--bg3)", color: "var(--text)" },
   segBtnLiveActive: { background: "rgba(231,76,60,0.15)", color: "var(--loss)" },
@@ -1542,17 +1601,12 @@ const styles = {
   continentBar: { display: "flex", alignItems: "center", gap: 8, padding: "10px 24px", borderBottom: "1px solid var(--border)", flexWrap: "wrap" },
   contChip: { fontSize: 13, fontWeight: 600, color: "var(--text2)", background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 16, padding: "4px 12px", cursor: "pointer" },
   contChipActive: { background: "var(--accent)", color: "#04121f", border: "1px solid var(--accent)" },
-  filterBar: { display: "flex", alignItems: "center", gap: 8, padding: "10px 24px", borderBottom: "1px solid var(--border)", flexWrap: "wrap" },
-  filterLabel: { fontSize: 12, color: "var(--text3)", textTransform: "uppercase", letterSpacing: 0.5, marginRight: 2 },
-  filterChip: { fontSize: 13, color: "var(--text2)", background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 16, padding: "4px 12px" },
+  // One swipeable row on every screen size (it used to wrap onto 2–3 lines).
+  filterBar: { display: "flex", alignItems: "center", gap: 8, padding: "10px 24px", borderBottom: "1px solid var(--border)", flexWrap: "nowrap", overflowX: "auto", scrollbarWidth: "none" },
+  filterLabel: { flexShrink: 0, fontSize: 12, color: "var(--text3)", textTransform: "uppercase", letterSpacing: 0.5, marginRight: 2 },
+  filterChip: { flexShrink: 0, fontSize: 13, color: "var(--text2)", background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 16, padding: "4px 12px" },
   filterChipActive: { background: "var(--accent)", color: "#04121f", border: "1px solid var(--accent)", fontWeight: 600 },
-  filterHint: { fontSize: 12, color: "var(--text3)" },
-  leagueWrap: { position: "relative" },
-  leagueSelect: { display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--text)", background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 8, padding: "5px 10px", maxWidth: 220 },
-  leagueSelectText: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  leagueCaret: { fontSize: 9, color: "var(--text3)", flexShrink: 0 },
-  menuOverlay: { position: "fixed", inset: 0, zIndex: 18 },
-  leagueMenu: { position: "absolute", top: "calc(100% + 4px)", right: 0, zIndex: 19, background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 10, padding: 6, minWidth: 210, maxHeight: 320, overflowY: "auto", boxShadow: "0 8px 24px rgba(0,0,0,0.45)" },
+  filterHint: { fontSize: 12, color: "var(--text3)", whiteSpace: "nowrap", flexShrink: 0 },
   menuItem: { display: "flex", alignItems: "center", gap: 8, padding: "7px 8px", fontSize: 13, color: "var(--text)", borderRadius: 6, whiteSpace: "nowrap", cursor: "pointer" },
   note: { display: "flex", alignItems: "flex-start", gap: 6, padding: "8px 24px", fontSize: 12, color: "var(--text3)", borderBottom: "1px solid var(--border)", lineHeight: 1.45 },
   list: { flex: 1, overflowY: "auto", padding: "16px 24px", display: "flex", flexDirection: "column", gap: 16, maxWidth: 780, width: "100%", margin: "0 auto" },

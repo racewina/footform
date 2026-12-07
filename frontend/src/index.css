@@ -131,6 +131,28 @@ button {
   }
   .ff-filterbar::-webkit-scrollbar { display: none; }
 
+  /* Filters panel: a bottom sheet over a dimmed page on phones (a dropdown on
+     wider screens). */
+  .ff-sheetscrim { background: rgba(0, 0, 0, 0.55) !important; }
+  .ff-sheet {
+    position: fixed !important;
+    top: auto !important;
+    left: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    width: auto !important;
+    max-height: 82vh !important;
+    border-radius: 16px 16px 0 0 !important;
+    padding-bottom: env(safe-area-inset-bottom);
+    animation: ffSheetUp 180ms ease-out;
+  }
+  /* Status tabs + Filters button share one row: tighter tabs, icon-only button
+     (the badge still shows how many filters are on). */
+  .ff-segbtn { padding: 6px 7px !important; gap: 4px !important; font-size: 12.5px !important; }
+  .ff-seggroup { gap: 0 !important; }
+  .ff-filtersbtn { padding: 7px 9px !important; }
+  .ff-filterstext { display: none; }
+
   /* Disclaimer, when expanded on a phone, gets tighter padding. */
   .ff-note { padding: 6px 16px !important; }
 
@@ -143,4 +165,9 @@ button {
   .ff-achips > * > *:last-child { font-size: 14px !important; }
   .ff-actionrow { padding: 0 14px 10px !important; gap: 6px !important; }
   .ff-actionrow > * { padding: 6px 6px !important; font-size: 11.5px !important; }
+}
+
+@keyframes ffSheetUp {
+  from { transform: translateY(24px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
 }
