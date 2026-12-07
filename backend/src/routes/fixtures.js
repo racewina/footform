@@ -2192,7 +2192,24 @@ function formTableFrom(events, n = 6) {
 // One league's table for the Match Centre: the official standings (group holding
 // the teams) with a computed last-6 form table; computed entirely from the season's
 // results when the feed has no standings.
-async function centreTable(leagueId, teamIds) {
+// Rounds that have a table: a league season, or a cup's group / league phase
+// ("League Stage - 6", "Group B - 3", "Regular Season - 14"). Everything else —
+// qualifying rounds, play-offs, Round of 16, finals — is a knockout tie.
+const isTableRound = (round) => /regular season|league stage|league phase|group/i.test(round || "");
+
+// Cup standings describe qualification as "Promotion - Champions League (Play
+// Offs: 1/8-finals)"; say what it means instead.
+const CUP_STAGE = { 2: "Final", 4: "Semi-finals", 8: "Quarter-finals", 16: "Round of 16", 32: "Round of 32" };
+function cupZone(zone) {
+  const m = /play ?offs?:\s*1\/(\d+)-finals?/i.exec(zone || "");
+  if (!m) return zone;
+  const n = Number(m[1]); // 1/8-finals = the last 16
+  return n === 16 ? "Knockout play-offs" : CUP_STAGE[n * 2] || zone;
+}
+
+// standingsOnly: a cup/continental competition — use its own standings and never
+// compute a table from its results (those mix in qualifiers and knockout ties).
+async function centreTable(leagueId, teamIds, { standingsOnly = false } = {}) {
   const league = LEAGUES_BY_ID[String(leagueId)];
   const season = await getCurrentSeason(leagueId);
   if (!league || !season) return null;
@@ -2204,8 +2221,12 @@ async function centreTable(leagueId, teamIds) {
     }).then((v) => v?.groups || []).catch(() => []),
   ]);
   const form = formTableFrom(events);
-  let rows = (groups.find((g) => g.some((r) => teamIds.includes(r.id))) || groups[0] || []);
-  if (!rows.length) {
+  // The group holding both sides, else either side; a cup with neither side in
+  // its standings (e.g. they came through qualifying into a knockout) has none.
+  let rows = groups.find((g) => teamIds.every((id) => g.some((r) => r.id === id)))
+    || groups.find((g) => g.some((r) => teamIds.includes(r.id)))
+    || (standingsOnly ? [] : groups[0] || []);
+  if (!rows.length && !standingsOnly) {
     // No standings feed: build all/home/away from the season's results.
     const acc = new Map();
     for (const e of events.filter(isFinishedScored)) {
@@ -2225,10 +2246,11 @@ async function centreTable(leagueId, teamIds) {
   if (!rows.length) return null;
   return {
     league: { id: String(leagueId), name: league.name, country: league.country, flag: league.flag },
-    group: rows[0]?.group && rows[0].group !== league.name ? rows[0].group : null,
+    // "West Region" / "Group B" — but not the competition's own name repeated.
+    group: rows[0]?.group && !rows[0].group.toLowerCase().includes(league.name.toLowerCase()) ? rows[0].group : null,
     rows: rows.map((r) => {
       const f = form.get(r.id);
-      return { pos: r.pos, id: r.id, name: r.name, logo: r.logo || teamLogoUrl(r.id), zone: r.zone, all: r.all, home: r.home, away: r.away, form6: f?.last || null, form: r.form || f?.form || "" };
+      return { pos: r.pos, id: r.id, name: r.name, logo: r.logo || teamLogoUrl(r.id), zone: cupZone(r.zone), all: r.all, home: r.home, away: r.away, form6: f?.last || null, form: r.form || f?.form || "" };
     }),
   };
 }
@@ -2372,13 +2394,14 @@ async function buildMatchCentre(fixtureId) {
     .sort((a, b) => b.startTimestamp - a.startTimestamp);
   const homePast = before(homeEv), awayPast = before(awayEv), h2hPast = before(h2hEv);
 
-  // Tables: the match's own league when it's a domestic league; otherwise (cups,
-  // Europe) each side's domestic league — the latest one in its history.
-  const domesticOf = (past) => past.find((e) => isDomesticLeague(e.leagueId))?.leagueId;
-  const tableLeagues = isDomesticLeague(leagueId)
-    ? [leagueId]
-    : [...new Set([domesticOf(homePast), domesticOf(awayPast)].filter(Boolean).map(String))];
-  const tables = (await Promise.all(tableLeagues.map((lid) => centreTable(lid, [homeId, awayId]).catch(() => null)))).filter(Boolean);
+  // Table: the competition this match is in. A domestic league → its table; a
+  // cup / continental competition in its group or league phase → that
+  // competition's standings (e.g. Champions League league phase, AFC group);
+  // a knockout round → no table at all.
+  const knockout = !isDomesticLeague(leagueId) && !isTableRound(fx.round);
+  const tables = leagueId && !knockout
+    ? [await centreTable(leagueId, [homeId, awayId], { standingsOnly: !isDomesticLeague(leagueId) }).catch(() => null)].filter(Boolean)
+    : [];
 
   const homeRows = homePast.slice(0, 15).map((e) => centreMatchRow(e, homeId));
   const awayRows = awayPast.slice(0, 15).map((e) => centreMatchRow(e, awayId));
@@ -2402,7 +2425,8 @@ async function buildMatchCentre(fixtureId) {
 
   return {
     fixtureId: Number(fixtureId), kickoff, status: fx.status, modelPending: !calls,
-    league: leagueId ? { id: leagueId, name: fx.leagueName } : null,
+    league: leagueId ? { id: leagueId, name: fx.leagueName, round: fx.round || null } : null,
+    knockout,
     home: { id: homeId, name: homeName, logo: teamLogoUrl(homeId), restDays: restDays(homePast) },
     away: { id: awayId, name: awayName, logo: teamLogoUrl(awayId), restDays: restDays(awayPast) },
     tables,
@@ -2415,7 +2439,7 @@ router.get("/match/:fixtureId/centre", async (req, res) => {
   const fixtureId = String(req.params.fixtureId || "");
   if (!/^\d+$/.test(fixtureId)) return res.status(400).json({ error: "Bad fixture id" });
   try {
-    const out = await swrGet(`centre:v1:${fixtureId}`, {
+    const out = await swrGet(`centre:v2:${fixtureId}`, {
       build: () => buildMatchCentre(fixtureId),
       limitMs: 3 * 3600 * 1000, allowStale: true, keepS: 3 * 24 * 3600, memS: 30 * 60,
       save: (v) => !v.modelPending,

@@ -29,21 +29,30 @@ export default function MatchCentre({ fixture }) {
     refetchInterval: (q) => (q.state.data?.modelPending ? 5000 : false),
   });
 
+  // Knockout ties (and anything else without a table) drop the Table tab and
+  // open on Matches.
+  const noTable = data && !(data.tables || []).length;
+  const tabs = noTable ? TABS.filter((t) => t.key !== "table") : TABS;
+  const cur = noTable && tab === "table" ? "matches" : tab;
+
   return (
     <div style={s.wrap}>
       <div style={s.tabs} role="tablist">
-        {TABS.map((t) => (
-          <button key={t.key} role="tab" aria-selected={tab === t.key}
-            style={{ ...s.tab, ...(tab === t.key ? s.tabOn : {}) }} onClick={() => setTab(t.key)}>
+        {tabs.map((t) => (
+          <button key={t.key} role="tab" aria-selected={cur === t.key}
+            style={{ ...s.tab, ...(cur === t.key ? s.tabOn : {}) }} onClick={() => setTab(t.key)}>
             {t.label}
           </button>
         ))}
       </div>
       {isLoading && <div style={s.muted}>Loading match centre…</div>}
       {isError && <div style={s.err}>{error.message}</div>}
-      {data && tab === "table" && <TableTab data={data} />}
-      {data && tab === "matches" && <MatchesTab data={data} />}
-      {data && tab === "markets" && <MarketsTab data={data} prediction={fixture.prediction} />}
+      {data?.knockout && data.league?.round && (
+        <div style={s.roundNote}>{data.league.name} · {data.league.round} — knockout tie, no table</div>
+      )}
+      {data && cur === "table" && <TableTab data={data} />}
+      {data && cur === "matches" && <MatchesTab data={data} />}
+      {data && cur === "markets" && <MarketsTab data={data} prediction={fixture.prediction} />}
     </div>
   );
 }
@@ -60,6 +69,7 @@ const VIEWS = [
 function zoneColor(zone) {
   if (!zone) return null;
   if (/relegation/i.test(zone)) return "var(--loss)";
+  if (/round of 16|quarter-finals|semi-finals/i.test(zone)) return "var(--win)"; // cup: straight through
   if (/champions league|promotion/i.test(zone) && !/play-?off/i.test(zone)) return "var(--win)";
   if (/europa|conference|play-?off|qualif|libertadores|sudamericana/i.test(zone)) return "#3b82f6";
   return "var(--draw)";
@@ -351,6 +361,7 @@ const s = {
   tabs: { display: "flex", gap: 4, background: "var(--bg2)", borderRadius: 8, padding: 3, marginBottom: 10 },
   tab: { flex: 1, fontSize: 13, padding: "7px 4px", borderRadius: 6, border: "none", background: "none", color: "var(--text2)", cursor: "pointer" },
   tabOn: { background: "var(--bg3)", color: "var(--text)", fontWeight: 600, boxShadow: "0 0 0 1px var(--border)" },
+  roundNote: { fontSize: 11, color: "var(--text3)", padding: "0 2px 8px" },
   muted: { fontSize: 12, color: "var(--text3)", padding: "8px 2px" },
   err: { fontSize: 12, color: "var(--loss)", padding: "8px 2px" },
   hint: { fontSize: 11, color: "var(--text3)", marginTop: 6, lineHeight: 1.4 },

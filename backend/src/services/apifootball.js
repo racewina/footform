@@ -347,6 +347,7 @@ export async function fetchFixtureTeams(fixtureId) {
     season: fx.league?.season ?? null,
     leagueId: fx.league?.id ?? null,
     leagueName: fx.league?.name ?? null,
+    round: fx.league?.round ?? null,
     kickoff: fx.fixture?.timestamp ?? null,
     status: mapStatus(fx.fixture?.status?.short),
   };
