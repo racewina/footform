@@ -3596,7 +3596,12 @@ router.get("/europe-strongest", async (req, res) => {
       leaguesScanned: leagues.length,
       categories,
     };
-    sharedSet(cacheKey, result, TTL.SLATE); // freeze the day's pool, shared by every instance
+    // Freeze the day's pool, shared by every instance — but never an EMPTY scan
+    // while European leagues are playing: that means the league builds failed
+    // (cold start / feed hiccup), and freezing it blanked the section for the whole
+    // day (seen for tz=UTC). Hold an empty result for 5 minutes, then retry.
+    if (leagues.length || !euIds.length) sharedSet(cacheKey, result, TTL.SLATE);
+    else cacheSet(cacheKey, result, 300);
     res.json({ ...result, fromCache: false });
   } catch (err) {
     console.error(`[europe-strongest] ${err.message}`);

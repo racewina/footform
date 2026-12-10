@@ -303,8 +303,13 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
   // Normalize both the single-league and cross-league ("today") responses into
   // a common list of { league, fixtures } groups, then apply the prediction
   // filter inside each group.
+  // Youth sides (U18 / U-21 friendlies and the like) are left out of the
+  // cross-league lists — they're thin on data and crowd out senior football. A
+  // league's own page still lists them.
   let groups = isTodayView
-    ? (data?.leagues || []).map((g) => ({ league: g.league, season: g.season, fixtures: g.fixtures || [] }))
+    ? (data?.leagues || [])
+        .map((g) => ({ league: g.league, season: g.season, fixtures: (g.fixtures || []).filter((f) => !isYouthFixture(f)) }))
+        .filter((g) => g.fixtures.length)
     : data?.league
     ? [{ league: data.league, season: data.season, fixtures: data.fixtures || [] }]
     : [];
@@ -1374,19 +1379,20 @@ function AnalysisModal({ fixture, league, prediction: p, onClose }) {
   const awayName = fixture.awayTeam?.shortName || fixture.awayTeam?.name || "Away";
   const favName = m.winner === "home" ? homeName : awayName;
 
-  // Each verdict is a positive call when the model's probability clears 50%.
+  // Each market gets a confidence level rather than a pass/fail tick — a 52% call
+  // is a coin flip, not a "yes".
   const verdicts = [
-    { label: `${favName} to win the tie`, val: m.win },
+    { label: `${favName} to win`, val: m.win },
     { label: `${homeName} to score 1+ goal`, val: m.home1Plus },
     { label: `${awayName} to score 1+ goal`, val: m.away1Plus },
     { label: "Both teams to score (BTTS)", val: m.btts },
     { label: "Over 2.5 goals", val: m.over25 },
   ];
 
-  const positives = verdicts.filter((v) => v.val >= 50);
+  const positives = verdicts.filter((v) => v.val >= 55);
   const summary =
     positives.length === 0
-      ? `A cagey, low-confidence call — none of the main markets clear 50%. ${favName} are marginal favourites.`
+      ? `A cagey, low-confidence call — none of the main markets reach 55%. ${favName} are marginal favourites.`
       : `The model leans ${favName} (${m.win}%). ` +
         positives
           .filter((v) => !v.label.includes("to win"))
@@ -1413,10 +1419,10 @@ function AnalysisModal({ fixture, league, prediction: p, onClose }) {
 
         <div style={styles.modalVerdicts}>
           {verdicts.map((v) => {
-            const good = v.val >= 50;
+            const c = confidenceLevel(v.val);
             return (
               <div key={v.label} style={styles.verdictRow}>
-                <span style={styles.verdictIcon}>{good ? "✅" : "❌"}</span>
+                <span style={{ ...styles.verdictLevel, color: c.color, borderColor: c.color }}>{c.label}</span>
                 <span style={styles.verdictLabel}>{v.label}</span>
                 <span style={{ ...styles.verdictPct, color: pctColor(v.val) }}>{v.val}%</span>
               </div>
@@ -1439,6 +1445,18 @@ function AnalysisModal({ fixture, league, prediction: p, onClose }) {
       </div>
     </div>
   );
+}
+
+const YOUTH_RX = /\bU-?\d{2}\b/i;
+const isYouthFixture = (f) => YOUTH_RX.test(`${f.homeTeam?.name || ""} ${f.awayTeam?.name || ""}`);
+
+// Strong 70%+ · Lean 55–69% · Coin flip 45–54% · Less likely under 45%.
+function confidenceLevel(val) {
+  const v = Number(val) || 0;
+  if (v >= 70) return { label: "Strong", color: "var(--win)" };
+  if (v >= 55) return { label: "Lean", color: "#a3d977" };
+  if (v >= 45) return { label: "Coin flip", color: "var(--draw)" };
+  return { label: "Less likely", color: "var(--text3)" };
 }
 
 function TeamGoals({ name, onePlus = 0, twoPlus = 0, highlightOne, highlightTwo, last }) {
@@ -1662,7 +1680,7 @@ const styles = {
   modalClose: { fontSize: 16, color: "var(--text2)", padding: "2px 8px", borderRadius: 6, background: "var(--bg3)", flexShrink: 0 },
   modalVerdicts: { display: "flex", flexDirection: "column", padding: "10px 18px" },
   verdictRow: { display: "flex", alignItems: "center", gap: 10, padding: "9px 0", borderBottom: "1px solid var(--border)" },
-  verdictIcon: { fontSize: 15, flexShrink: 0, width: 20, textAlign: "center" },
+  verdictLevel: { flexShrink: 0, width: 80, textAlign: "center", fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.3, border: "1px solid", borderRadius: 999, padding: "2px 0" },
   verdictLabel: { flex: 1, fontSize: 14, color: "var(--text)", minWidth: 0 },
   verdictPct: { fontSize: 14, fontWeight: 700, flexShrink: 0 },
   modalSummary: { padding: "12px 18px", background: "var(--bg3)", margin: "4px 14px", borderRadius: 10 },

@@ -13,6 +13,11 @@ import { LEAGUES, LEAGUES_BY_ID } from "../data/leagues.js";
 const router = Router();
 
 const SITE = "FootForm";
+// The one public address. Canonical / Open Graph / sitemap URLs always use it,
+// whichever host served the request (the old *.vercel.app address redirects here).
+export const SITE_URL = (process.env.SITE_URL || "https://footform.app").replace(/\/+$/, "");
+// "120+" — one league count everywhere (rounded down to the ten).
+export const LEAGUE_COUNT_LABEL = `${Math.floor(LEAGUES.length / 10) * 10}+`;
 
 // slug helpers ---------------------------------------------------------------
 export function slugify(s) {
@@ -38,7 +43,7 @@ const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 function baseUrl(req) {
-  const host = req.headers.host || "football-app-six.vercel.app";
+  const host = req.headers.host || "footform.app";
   const proto = req.headers["x-forwarded-proto"] || (host.startsWith("localhost") ? "http" : "https");
   return `${proto}://${host}`;
 }
@@ -48,7 +53,7 @@ function ymdUTC(d = new Date()) {
 }
 
 // Shared <head> + shell styling (minimal, self-contained, theme-matched).
-function page({ title, description, canonical, jsonLd, body, base }) {
+function page({ title, description, canonical, jsonLd, body, base, noindex = false }) {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -57,13 +62,13 @@ function page({ title, description, canonical, jsonLd, body, base }) {
 <title>${esc(title)}</title>
 <meta name="description" content="${esc(description)}" />
 <link rel="canonical" href="${esc(canonical)}" />
-<meta name="robots" content="index, follow" />
+<meta name="robots" content="${noindex ? "noindex, follow" : "index, follow"}" />
 <meta property="og:type" content="website" />
 <meta property="og:site_name" content="${SITE}" />
 <meta property="og:title" content="${esc(title)}" />
 <meta property="og:description" content="${esc(description)}" />
 <meta property="og:url" content="${esc(canonical)}" />
-<meta property="og:image" content="${base}/og-image.jpg" />
+<meta property="og:image" content="${SITE_URL}/og-image.jpg" />
 <meta name="twitter:card" content="summary_large_image" />
 <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 ${jsonLd ? `<script type="application/ld+json">${jsonLd}</script>` : ""}
@@ -84,6 +89,9 @@ h1{font-size:26px;margin:24px 0 6px}
 .grid{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .chip{background:#0c1622;border:1px solid #16222f;border-radius:8px;padding:6px 10px;font-size:14px}
 .foot{color:#6b8299;font-size:12px;margin-top:32px;border-top:1px solid #16222f;padding-top:16px}
+.foot nav{display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:10px;font-size:13px}
+.foot p{margin:6px 0}
+.doc h2{font-size:18px;margin:26px 0 6px}.doc p,.doc li{color:#c5d3e0}.doc ul{padding-left:20px}
 .ac-wrap{position:relative}
 .ac{position:absolute;left:0;right:0;top:100%;margin-top:-10px;z-index:5;background:#0c1622;border:1px solid #23384d;border-radius:10px;max-height:360px;overflow:auto;box-shadow:0 10px 30px rgba(0,0,0,.45)}
 .ac-row{display:flex;align-items:center;gap:10px;padding:9px 12px;color:#e6edf3;border-bottom:1px solid #16222f}
@@ -96,14 +104,26 @@ a.m:hover{border-color:#2ecc71;text-decoration:none}
 </style>
 </head>
 <body>
-<header><span class="brand">⚽ ${SITE}</span> <span style="color:#6b8299">· Football predictions</span></header>
+<header><a class="brand" href="/">⚽ ${SITE}</a> <span style="color:#6b8299">· Football predictions</span></header>
 <div class="wrap">
 ${body}
-<p class="foot">Predictions are model estimates, updated continuously and may change up to ~30 minutes before kickoff. Estimates only — not betting advice.</p>
+${siteFooter()}
 </div>
 <script>document.querySelectorAll("time[data-ts]").forEach(function(e){e.textContent=new Date(+e.dataset.ts*1000).toLocaleString(undefined,{weekday:"short",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})})</script>
 </body>
 </html>`;
+}
+
+// Site-wide footer: trust pages + the responsible-gambling notice. Mirrored in the
+// app's sidebar (Sidebar.jsx) — keep the wording in step.
+export const RG_NOTICE = "18+ only — or the legal age where you live. FootForm gives model estimates, not tips or guarantees: most bets lose. Never stake more than you can afford to lose.";
+const RG_HELP = 'Need help? <a href="https://www.gamblingtherapy.org/" rel="noopener" target="_blank">GamblingTherapy.org</a> offers free, confidential support worldwide.';
+function siteFooter() {
+  return `<footer class="foot">
+<nav><a href="/about">About</a><a href="/how-it-works">How the model works</a><a href="/terms">Terms of Use</a><a href="/privacy">Privacy Policy</a><a href="/contact">Contact</a><a href="/leagues">All leagues</a></nav>
+<p>Predictions are model estimates, updated continuously and may change up to ~30 minutes before kickoff. Estimates only — not betting advice.</p>
+<p>${esc(RG_NOTICE)} ${RG_HELP}</p>
+</footer>`;
 }
 
 // A team-vs-team line with the model's read, as plain crawlable text, linking to
@@ -113,7 +133,8 @@ function fixtureLine(fx, leagueSlugStr) {
   const h = esc(fx.homeTeam?.name || "Home");
   const a = esc(fx.awayTeam?.name || "Away");
   const href = leagueSlugStr ? `/league/${leagueSlugStr}/${matchSlug(fx)}` : null;
-  const title = href ? `<a class="t" href="${href}">${h} vs ${a}</a>` : `<span class="t">${h} vs ${a}</span>`;
+  const title = (href ? `<a class="t" href="${href}">${h} vs ${a}</a>` : `<span class="t">${h} vs ${a}</span>`) +
+    (fx.startTimestamp ? ` <span style="color:#6b8299;font-size:13px">· <time data-ts="${fx.startTimestamp}">${esc(new Date(fx.startTimestamp * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" }))} UTC</time></span>` : "");
   if (!p || p.home == null) return `<div class="m">${title}</div>`;
   const m = p.markets || {};
   return `<div class="m">${title}` +
@@ -156,15 +177,15 @@ router.get("/leagues", (req, res) => {
       `</div>`
     ).join("");
   const body = `<h1>Football leagues &amp; predictions</h1>
-<p class="sub">Model-based match predictions across ${LEAGUES.length}+ leagues worldwide. Pick a league:</p>
+<p class="sub">Model-based match predictions across ${LEAGUE_COUNT_LABEL} leagues worldwide. Pick a league:</p>
 ${sections}
 <a class="cta" href="/">Open the live app →</a>`;
   res.set("Cache-Control", "public, s-maxage=86400, stale-while-revalidate=604800");
   res.type("html").send(page({
     base,
-    title: `Football leagues & predictions across ${LEAGUES.length}+ competitions | ${SITE}`,
-    description: `Browse model-based football predictions for ${LEAGUES.length}+ leagues worldwide — win probability, over/under, both teams to score and more.`,
-    canonical: `${base}/leagues`,
+    title: `Football leagues & predictions across ${LEAGUE_COUNT_LABEL} competitions | ${SITE}`,
+    description: `Browse model-based football predictions for ${LEAGUE_COUNT_LABEL} leagues worldwide — win probability, over/under, both teams to score and more.`,
+    canonical: `${SITE_URL}/leagues`,
     body,
   }));
 });
@@ -175,7 +196,7 @@ router.get("/league/:slug", async (req, res) => {
   const league = id && LEAGUES_BY_ID[id];
   if (!league) return res.status(404).type("html").send(page({
     base: baseUrl(req), title: `League not found | ${SITE}`, description: "League not found.",
-    canonical: `${baseUrl(req)}/leagues`,
+    canonical: `${SITE_URL}/leagues`,
     body: `<h1>League not found</h1><p><a href="/leagues">See all leagues →</a></p>`,
   }));
 
@@ -206,14 +227,14 @@ router.get("/league/:slug", async (req, res) => {
 <h1>${esc(league.flag)} ${esc(name)} predictions</h1>
 <p class="sub">${esc(league.country)} · ${lines ? `fixtures ${esc(when)}` : "upcoming fixtures"} with model win probabilities, over/under 1.5 &amp; 2.5 goals and both teams to score.</p>
 ${lines || `<p>No ${esc(name)} matches in the next two weeks. Check the live app for the latest fixtures.</p>`}
-<a class="cta" href="/?league=${esc(id)}&date=${esc(date)}">Open ${esc(name)} in the live app →</a>`;
+<a class="cta" href="/matches/${esc(id)}?date=${esc(date)}">Open ${esc(name)} in the live app →</a>`;
 
   res.set("Cache-Control", "public, s-maxage=600, stale-while-revalidate=86400");
   res.type("html").send(page({
     base,
     title: `${name} predictions — today's fixtures & odds insight | ${SITE}`,
     description: `Today's ${name} (${league.country}) match predictions: win probability, over/under 1.5 & 2.5 goals, and both teams to score. Model estimates, updated continuously.`,
-    canonical: `${base}/league/${req.params.slug}`,
+    canonical: `${SITE_URL}/league/${req.params.slug}`,
     jsonLd: fixturesJsonLd(fixtures, name),
     body,
   }));
@@ -230,7 +251,7 @@ router.get("/league/:slug/:matchSlug", async (req, res) => {
   const fixtureId = (req.params.matchSlug.match(/(\d+)$/) || [])[1];
   const notFound = (msg) => res.status(404).type("html").send(page({
     base, title: `Match not found | ${SITE}`, description: "Match not found.",
-    canonical: `${base}/leagues`,
+    canonical: `${SITE_URL}/leagues`,
     body: `<h1>Match not found</h1><p>${esc(msg)}</p><p>${league ? `<a href="/league/${req.params.slug}">See ${esc(league.name)} fixtures →</a>` : `<a href="/leagues">All leagues →</a>`}</p>`,
   }));
   if (!league || !fixtureId) return notFound("This match link isn't valid.");
@@ -257,7 +278,11 @@ router.get("/league/:slug/:matchSlug", async (req, res) => {
   const p = fx.prediction || {};
   const m = p.markets || {};
   const ko = fx.startTimestamp ? new Date(fx.startTimestamp * 1000) : null;
-  const koText = ko ? ko.toLocaleString("en-GB", { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) + " UTC" : "TBC";
+  // Rendered in UTC for crawlers; the page script rewrites <time data-ts> into the
+  // reader's own local time.
+  const koHtml = ko
+    ? `<time data-ts="${fx.startTimestamp}" datetime="${ko.toISOString()}">${esc(ko.toLocaleString("en-GB", { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }))} UTC</time>`
+    : "Kickoff TBC";
 
   const rows = [];
   if (p.home != null) rows.push(`<div class="p">Match result — ${h} <b>${p.home}%</b> · Draw <b>${p.draw}%</b> · ${a} <b>${p.away}%</b></div>`);
@@ -266,10 +291,13 @@ router.get("/league/:slug/:matchSlug", async (req, res) => {
   if (m.home1Plus != null) rows.push(`<div class="p">${h} to score <b>${m.home1Plus}%</b> (2+ <b>${m.home2Plus}%</b>) · ${a} to score <b>${m.away1Plus}%</b> (2+ <b>${m.away2Plus}%</b>)</div>`);
   if (m.expectedGoals != null) rows.push(`<div class="p">Expected goals <b>${m.expectedGoals}</b></div>`);
 
-  const fav = p.home != null ? (p.home >= p.away && p.home >= p.draw ? h + " are favourites" : p.away >= p.draw ? a + " are favourites" : "a draw is most likely") : null;
-  const lead = fav
-    ? `Our model makes ${fav} in this ${esc(league.name)} fixture` + (p.home != null ? ` — ${h} ${p.home}%, draw ${p.draw}%, ${a} ${p.away}%.` : ".")
-    : `Model prediction for ${h} vs ${a} in the ${esc(league.name)}.`;
+  const favName = p.home != null ? (p.home >= p.away && p.home >= p.draw ? h : p.away >= p.draw ? a : null) : undefined;
+  const split = p.home != null ? ` — ${h} ${p.home}%, draw ${p.draw}%, ${a} ${p.away}%.` : ".";
+  const lead = favName
+    ? `Our model makes ${favName} favourites in this ${esc(league.name)} fixture${split}`
+    : favName === null
+      ? `Our model rates a draw as the most likely result in this ${esc(league.name)} fixture${split}`
+      : `Model prediction for ${h} vs ${a} in the ${esc(league.name)}.`;
 
   const jsonLd = JSON.stringify({
     "@context": "https://schema.org", "@type": "SportsEvent",
@@ -283,17 +311,17 @@ router.get("/league/:slug/:matchSlug", async (req, res) => {
 
   const body = `<p style="color:#6b8299;font-size:13px"><a href="/leagues">All leagues</a> › <a href="/league/${req.params.slug}">${esc(league.flag)} ${esc(league.name)}</a> › ${h} vs ${a}</p>
 <h1>${h} vs ${a} prediction</h1>
-<p class="sub">${esc(league.name)} · ${esc(koText)}</p>
+<p class="sub">${esc(league.name)} · ${koHtml}</p>
 <p>${lead}</p>
 <div class="m">${rows.join("") || "<div class='p'>Prediction not available yet.</div>"}</div>
-<a class="cta" href="/?league=${esc(id)}&date=${esc(date)}&match=${esc(fixtureId)}">Open this match in the live app →</a>`;
+<a class="cta" href="/matches/${esc(id)}?date=${esc(date)}&match=${esc(fixtureId)}">Open this match in the live app →</a>`;
 
   res.set("Cache-Control", "public, s-maxage=600, stale-while-revalidate=86400");
   res.type("html").send(page({
     base,
     title: `${fx.homeTeam?.name} vs ${fx.awayTeam?.name} prediction — ${league.name} | ${SITE}`,
     description: `${fx.homeTeam?.name} vs ${fx.awayTeam?.name} (${league.name}) prediction` + (p.home != null ? `: ${fx.homeTeam?.name} win ${p.home}%, draw ${p.draw}%, ${fx.awayTeam?.name} win ${p.away}%` : "") + (m.over25 != null ? `, over 2.5 ${m.over25}%, BTTS ${m.btts}%` : "") + ". Model estimate — not betting advice.",
-    canonical: `${base}/league/${req.params.slug}/${req.params.matchSlug}`,
+    canonical: `${SITE_URL}/league/${req.params.slug}/${req.params.matchSlug}`,
     jsonLd,
     body,
   }));
@@ -319,7 +347,7 @@ function unlockPage(req, { next, error } = {}) {
   const base = baseUrl(req);
   return page({
     base, title: `Enter access code | ${SITE}`, description: "This tool is private.",
-    canonical: `${base}/predict`,
+    canonical: `${SITE_URL}/predict`,
     body: `<h1>🔒 Private</h1>
 <p class="sub">This prediction tool is private. Enter the access code to continue.</p>
 <form action="/predict/unlock" method="post" style="display:flex;gap:8px;margin:16px 0;flex-wrap:wrap;max-width:360px">
@@ -392,7 +420,7 @@ router.get("/predict", async (req, res) => {
     }
     return res.type("html").send(page({
       base, title: `Match prediction | ${SITE}`, description: "Enter a fixture to get the VIP model's most likely betting events.",
-      canonical: `${base}/predict`,
+      canonical: `${SITE_URL}/predict`,
       body: `<h1>⚡ Match prediction</h1>${searchForm(q)}<p class="sub">Couldn't read that — enter a fixture like <b>Arsenal vs Chelsea</b>.</p>`,
     }));
   }
@@ -403,7 +431,7 @@ router.get("/predict", async (req, res) => {
     base,
     title: `Match prediction — most likely betting events for any fixture | ${SITE}`,
     description: `Enter any football fixture and get the VIP model's most likely betting events — win, goals, both teams to score and more — ranked by confidence with bookmaker odds.`,
-    canonical: `${base}/predict`,
+    canonical: `${SITE_URL}/predict`,
     body: `<h1>⚡ Match prediction</h1>
 <p class="sub">Type 3+ letters of a team and pick it to see its upcoming fixtures — or type a whole fixture — and get the VIP model's most likely betting events, ranked by confidence with bookmaker odds.</p>
 ${searchForm()}
@@ -422,7 +450,7 @@ router.get("/predict/team/:slug", async (req, res) => {
   if (!toolsAuthed(req)) return res.type("html").send(unlockPage(req, { next: req.originalUrl }));
   const id = Number((req.params.slug.match(/^(\d+)/) || [])[1]);
   const fail = (msg, code = 404) => res.status(code).type("html").send(page({
-    base, title: `Team fixtures | ${SITE}`, description: msg, canonical: `${base}/predict`,
+    base, title: `Team fixtures | ${SITE}`, description: msg, canonical: `${SITE_URL}/predict`,
     body: `<p style="color:#6b8299;font-size:13px"><a href="/predict">← New search</a></p><h1>Team fixtures</h1>${searchForm()}<p class="sub">${esc(msg)}</p>`,
   }));
   if (!id) return fail("Pick a team from the search.");
@@ -445,7 +473,7 @@ router.get("/predict/team/:slug", async (req, res) => {
     base,
     title: `${name} — upcoming fixtures & predictions | ${SITE}`,
     description: `${name}'s next fixtures — pick one for the VIP model's most likely betting events with bookmaker odds.`,
-    canonical: `${base}${req.path}`,
+    canonical: `${SITE_URL}${req.path}`,
     body: `<p style="color:#6b8299;font-size:13px"><a href="/predict">← New search</a></p>
 <h1>${data.team?.logo ? `<img src="${esc(data.team.logo)}" alt="" style="width:34px;height:34px;object-fit:contain;vertical-align:-7px;margin-right:8px">` : ""}${esc(name)}</h1>
 <p class="sub">Upcoming fixtures — tap one to see the prediction.</p>
@@ -466,7 +494,7 @@ router.get("/predict/:slug", async (req, res) => {
   })();
   const backForm = (q) => searchForm(q);
   const fail = (msg, code = 404) => res.status(code).type("html").send(page({
-    base, title: `Match prediction | ${SITE}`, description: msg, canonical: `${base}/predict`,
+    base, title: `Match prediction | ${SITE}`, description: msg, canonical: `${SITE_URL}/predict`,
     body: `<h1>Match prediction</h1>${backForm(home && away ? `${home} vs ${away}` : "")}<p class="sub">${esc(msg)}</p><p><a href="/predict">Try another fixture →</a></p>`,
   }));
   if (!fixtureId && (!home || !away)) return fail("Enter a fixture like 'Arsenal vs Chelsea'.");
@@ -495,7 +523,7 @@ router.get("/predict/:slug", async (req, res) => {
 <div class="p"><b>${e.probability}%</b> confidence${odds(e)} · ${esc(e.market)}</div>
 </div>`;
 
-  const canonical = fixtureId ? `${base}${req.path}` : `${base}/predict/${slugify(match.home)}-vs-${slugify(match.away)}`;
+  const canonical = fixtureId ? `${SITE_URL}${req.path}` : `${SITE_URL}/predict/${slugify(match.home)}-vs-${slugify(match.away)}`;
   const topLine = recommended
     ? `${recommended.selection} — ${recommended.probability}%${recommended.bookOdds ? ` @${recommended.bookOdds.toFixed(2)}` : ""}`
     : "see the ranked events";
@@ -561,7 +589,7 @@ router.get("/scan", async (req, res) => {
     base,
     title: `2+ goals scan — team to score 2+ picks by league | ${SITE}`,
     description: `Pick a league to see the model's "team to score 2+ goals" picks for upcoming fixtures with bookmaker odds, plus its backtested hit rate.`,
-    canonical: `${base}/scan`,
+    canonical: `${SITE_URL}/scan`,
     body: `<h1>📊 2+ goals scan</h1>
 <p class="sub">Pick a league to see the model's <b>team to score 2+ goals</b> picks for upcoming fixtures with bookmaker odds — plus how the pick has backtested.</p>
 <form action="/scan" method="get" style="display:flex;gap:8px;margin:16px 0;flex-wrap:wrap">
@@ -583,7 +611,7 @@ router.get("/scan/:idslug", async (req, res) => {
 
   const league = LEAGUES_BY_ID[String(parseInt(req.params.idslug, 10))];
   const fail = (msg, code = 404) => res.status(code).type("html").send(page({
-    base, title: `2+ goals scan | ${SITE}`, description: msg, canonical: `${base}/scan`,
+    base, title: `2+ goals scan | ${SITE}`, description: msg, canonical: `${SITE_URL}/scan`,
     body: `<h1>2+ goals scan</h1><p class="sub">${esc(msg)}</p><p><a href="/scan">Pick a league →</a></p>`,
   }));
   if (!league) return fail("That league isn't covered — pick one from the list.");
@@ -591,7 +619,7 @@ router.get("/scan/:idslug", async (req, res) => {
   const mode = req.query.mode === "backtest" ? "backtest" : "upcoming";
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date)) ? String(req.query.date) : ymdUTC();
   const within = ["1", "3", "6"].includes(String(req.query.within)) ? String(req.query.within) : "all";
-  const canonical = `${base}${scanUrl(league)}`;
+  const canonical = `${SITE_URL}${scanUrl(league)}`;
 
   // The engine (gated) — self-fetch with the tools pass, same as /predict.
   const call = (qs) => fetch(`${base}/api/team-2plus/scan?leagues=${league.id}&${qs}`, { headers: { "x-odds-pass": TOOLS_PASS } })
@@ -667,5 +695,161 @@ ${main}
     body,
   }));
 });
+
+// --- Trust pages ------------------------------------------------------------
+// Plain, server-rendered pages linked from every footer (here and in the app).
+// Terms / Privacy are drafts written to match what the site actually does — the
+// owner should review them; they are not legal advice.
+const CONTACT_EMAIL = process.env.CONTACT_EMAIL || "footform736@gmail.com";
+const UPDATED = "10 December 2026";
+
+function docPage(req, res, { path, title, description, body }) {
+  res.set("Cache-Control", "public, s-maxage=86400, stale-while-revalidate=604800");
+  res.type("html").send(page({
+    base: baseUrl(req), title: `${title} | ${SITE}`, description,
+    canonical: `${SITE_URL}${path}`,
+    body: `<article class="doc"><h1>${esc(title)}</h1>${body}</article>`,
+  }));
+}
+
+router.get("/about", (req, res) => docPage(req, res, {
+  path: "/about", title: "About FootForm",
+  description: `FootForm publishes model-based football predictions across ${LEAGUE_COUNT_LABEL} leagues worldwide — free, updated continuously, estimates only.`,
+  body: `<p class="sub">Football fixtures and model-based predictions across ${LEAGUE_COUNT_LABEL} leagues worldwide.</p>
+<p>FootForm turns fixtures, results, league tables and bookmaker prices into probabilities for every match we cover: win / draw / win, over/under goals, both teams to score, team goals, corners and player events. Everything is free to view.</p>
+<p>We built it as a research tool — one place to check form, tables, head-to-heads and the model's read before a match, instead of jumping between several sites.</p>
+<h2>What FootForm is not</h2>
+<p>FootForm is not a bookmaker and does not take bets. Our numbers are estimates, not tips or guarantees, and they are often wrong — football is unpredictable. See <a href="/how-it-works">how the model works</a> for its limits.</p>
+<p><a href="/">Open the app →</a></p>`,
+}));
+
+router.get("/how-it-works", (req, res) => docPage(req, res, {
+  path: "/how-it-works", title: "How the model works",
+  description: "The data FootForm uses, how its football predictions are calculated, how often they update, and their limitations.",
+  body: `<p class="sub">Plain-English notes on where FootForm's numbers come from — and where they fall short.</p>
+<h2>The data</h2>
+<ul>
+<li>Fixtures, live scores, final results, league tables and team histories from a licensed football data provider (API-Football), across ${LEAGUE_COUNT_LABEL} leagues and cups.</li>
+<li>Pre-match bookmaker prices for the main markets, used both to compare against our numbers and as an input (below).</li>
+</ul>
+<h2>The model</h2>
+<ul>
+<li><b>Goal model.</b> Each team's attacking and defensive strength is estimated from its recent league matches. A Dixon–Coles adjusted Poisson model turns the two strengths into a probability for every scoreline, and every market (result, over/under, both teams to score, team goals) is read off that scoreline grid. Pre-season friendlies are excluded from form.</li>
+<li><b>Team rating.</b> An Elo rating, seeded from last season and pulled back toward the average, acts as a second opinion. Early in a season we lean more on the rating; as games accumulate, current form counts for more.</li>
+<li><b>Market blend.</b> Where bookmaker prices exist, the model's probabilities are blended with the margin-free market prices, which carry information a statistical model can't see (team news, injuries).</li>
+<li><b>Calibration.</b> Goal markets are calibrated against thousands of finished matches, because raw model numbers were overconfident at the extremes (e.g. a "70%" that really landed about 60% of the time).</li>
+</ul>
+<p>No "AI" picks matches. FootForm's predictions are statistical. The Telegram bot uses an AI language model only to understand questions and put the model's own numbers into words.</p>
+<h2>How often it updates</h2>
+<p>Fixtures and predictions refresh continuously through the day, with a full refresh every hour. A prediction can still change up to about 30 minutes before kickoff as prices and confirmed team news move.</p>
+<h2>Limitations</h2>
+<ul>
+<li>Probabilities are estimates. A 70% pick should lose roughly three times in ten — and over short runs it can lose far more often.</li>
+<li>Lower leagues, women's and youth football, friendlies and early-season matches have less data, so the numbers there are less reliable.</li>
+<li>The model doesn't read team sheets directly; late injuries, rotation and suspensions are only reflected through the bookmaker prices.</li>
+<li>Bookmakers price these markets with a margin. Our own tests show that betting the model's "edges" against real bookmaker odds does not make a profit — treat FootForm as research, not a betting system.</li>
+</ul>
+<p>${esc(RG_NOTICE)} ${RG_HELP}</p>`,
+}));
+
+router.get("/terms", (req, res) => docPage(req, res, {
+  path: "/terms", title: "Terms of Use",
+  description: "The terms for using FootForm's football fixtures and predictions.",
+  body: `<p class="sub">Last updated ${UPDATED}.</p>
+<h2>1. Information only</h2>
+<p>FootForm provides football fixtures, statistics and model-based predictions for information and entertainment. Nothing on the site or in the FootForm Telegram bot is betting, financial or professional advice, and nothing is a guarantee of any result.</p>
+<h2>2. Age and local law</h2>
+<p>You must be 18 or older — or the legal age for gambling where you live, if higher — to use FootForm in connection with betting. You are responsible for knowing and following the gambling laws that apply to you. FootForm does not accept bets or handle money.</p>
+<h2>3. Accuracy</h2>
+<p>Data comes from third-party providers and can be late, incomplete or wrong. Predictions can change before kickoff and are frequently wrong. We do not promise that the site will be available, accurate or error-free.</p>
+<h2>4. Your decisions</h2>
+<p>Any bet you place is your own decision and at your own risk. To the fullest extent the law allows, FootForm is not liable for any loss arising from use of the site, its predictions or the bot.</p>
+<h2>5. Fair use</h2>
+<p>Don't scrape the site or API at scale, try to bypass access codes or rate limits, or resell our content without permission.</p>
+<h2>6. Third-party links</h2>
+<p>We link to other sites (for example bookmakers' prices or support services). We are not responsible for their content.</p>
+<h2>7. Changes</h2>
+<p>We may update these terms; the date above shows the latest version. Continuing to use FootForm means you accept the current terms.</p>
+<p>Questions: see <a href="/contact">Contact</a>.</p>`,
+}));
+
+router.get("/privacy", (req, res) => docPage(req, res, {
+  path: "/privacy", title: "Privacy Policy",
+  description: "What data FootForm collects and how it is used.",
+  body: `<p class="sub">Last updated ${UPDATED}.</p>
+<h2>No accounts</h2>
+<p>FootForm has no sign-up and no user accounts. We don't ask for your name, email or payment details to use the site.</p>
+<h2>What we collect</h2>
+<ul>
+<li><b>Anonymous usage statistics</b> through Vercel Web Analytics (pages viewed, country, device type). It doesn't use cookies and doesn't identify you personally.</li>
+<li><b>Server logs</b> kept briefly by our hosting provider (Vercel), such as IP address and the page requested, for security and troubleshooting.</li>
+<li><b>On your device:</b> the app may store an access-code cookie or local setting (only if you unlock a private tool) and cache files so it loads faster and works offline. You can clear these in your browser at any time.</li>
+<li><b>Telegram bot:</b> if you message the FootForm bot, Telegram passes us your chat ID and messages so we can reply; a daily list you set up is kept in a pinned message in your own chat. Messages may be processed by an AI language-model provider to understand your request.</li>
+</ul>
+<h2>What we don't do</h2>
+<p>We don't sell personal data, run advertising trackers, or build profiles of visitors.</p>
+<h2>Service providers</h2>
+<p>Hosting and analytics: Vercel. Football data: API-Football. Telegram bot messaging: Telegram. AI language processing for the bot: Anthropic.</p>
+<h2>Your choices</h2>
+<p>You can block analytics with a content blocker, clear site data in your browser, and stop or delete the bot chat in Telegram at any time. For any privacy request, see <a href="/contact">Contact</a>.</p>`,
+}));
+
+router.get("/contact", (req, res) => docPage(req, res, {
+  path: "/contact", title: "Contact",
+  description: "How to contact FootForm.",
+  body: CONTACT_EMAIL
+    ? `<p>Questions, corrections or privacy requests: <a href="mailto:${esc(CONTACT_EMAIL)}">${esc(CONTACT_EMAIL)}</a>.</p><p>We can't give personal betting advice.</p>`
+    : `<p>A contact address is being set up — please check back soon.</p><p>We can't give personal betting advice.</p>`,
+}));
+
+// --- sitemap.xml ---------------------------------------------------------------
+// Home, hubs, trust pages, every league page, and a match page for each covered,
+// not-yet-played fixture over the next three days (that's what the match pages can
+// resolve). Built from the shared all-fixtures-by-date cache; edge-cached 1h.
+router.get("/sitemap.xml", async (req, res) => {
+  const today = ymdUTC();
+  const url = (loc, lastmod, freq = "daily", prio) =>
+    `<url><loc>${esc(SITE_URL + loc)}</loc><lastmod>${lastmod}</lastmod><changefreq>${freq}</changefreq>${prio ? `<priority>${prio}</priority>` : ""}</url>`;
+  const urls = [
+    url("/", today, "hourly", "1.0"),
+    url("/leagues", today, "daily", "0.8"),
+    ...["/about", "/how-it-works", "/terms", "/privacy", "/contact"].map((p) => url(p, "2026-12-10", "monthly", "0.3")),
+    ...LEAGUES.map((l) => url(`/league/${leagueSlug(l)}`, today, "daily", "0.7")),
+  ];
+  try {
+    const { fixturesOnDateCached } = await import("./fixtures.js");
+    const days = [0, 1, 2].map((n) => shiftYmd(today, n));
+    const lists = await Promise.all(days.map((d) => fixturesOnDateCached(d).catch(() => [])));
+    const seen = new Set();
+    for (const list of lists) {
+      for (const f of list || []) {
+        const lg = LEAGUES_BY_ID[String(f.leagueId)];
+        if (!lg || f.status !== "notstarted" || seen.has(f.id) || YOUTH_RX.test(`${f.home} ${f.away}`)) continue;
+        seen.add(f.id);
+        urls.push(url(`/league/${leagueSlug(lg)}/${matchSlug({ id: f.id, homeTeam: { name: f.home }, awayTeam: { name: f.away } })}`, today, "hourly", "0.6"));
+      }
+    }
+  } catch (e) {
+    console.warn(`[sitemap] fixtures: ${e.message}`);
+  }
+  res.set("Cache-Control", "public, s-maxage=3600, stale-while-revalidate=86400");
+  res.type("application/xml").send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join("\n")}\n</urlset>\n`);
+});
+
+// Youth sides ("U18", "U-21", "U23 Women") — kept out of the sitemap.
+const YOUTH_RX = /\bU-?\d{2}\b/i;
+
+// --- 404 -----------------------------------------------------------------------
+// Unknown page URLs (vercel.json sends anything that isn't a file, an app view or
+// another route here) get a real 404 instead of the app shell with HTTP 200.
+export function notFoundPage(req, res) {
+  res.status(404).type("html").send(page({
+    base: baseUrl(req), title: `Page not found | ${SITE}`, description: "Page not found.",
+    canonical: `${SITE_URL}/`, noindex: true,
+    body: `<h1>Page not found</h1>
+<p class="sub">There's nothing at <code>${esc(req.path)}</code>.</p>
+<div class="grid"><a class="chip" href="/">Today's matches</a><a class="chip" href="/leagues">All leagues</a><a class="chip" href="/how-it-works">How the model works</a></div>`,
+  }));
+}
 
 export default router;

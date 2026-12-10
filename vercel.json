@@ -4,37 +4,213 @@
   "outputDirectory": "frontend/dist",
   "framework": null,
   "functions": {
-    "api/index.js": { "maxDuration": 300 },
-    "api/agent.js": { "maxDuration": 800 }
+    "api/index.js": {
+      "maxDuration": 300
+    },
+    "api/agent.js": {
+      "maxDuration": 800
+    }
   },
+  "redirects": [
+    {
+      "source": "/((?!api/).*)",
+      "has": [
+        {
+          "type": "host",
+          "value": "football-app-six.vercel.app"
+        }
+      ],
+      "destination": "https://footform.app/$1",
+      "permanent": true
+    }
+  ],
   "rewrites": [
-    { "source": "/api/cron/agent-report", "destination": "/api/agent" },
-    { "source": "/api/cron/week-picks", "destination": "/api/agent" },
-    { "source": "/api/cron/warm", "destination": "/api/agent" },
-    { "source": "/api/(.*)", "destination": "/api" },
-    { "source": "/leagues", "destination": "/api" },
-    { "source": "/league/(.*)", "destination": "/api" },
-    { "source": "/predict", "destination": "/api" },
-    { "source": "/predict/(.*)", "destination": "/api" },
-    { "source": "/scan", "destination": "/api" },
-    { "source": "/scan/(.*)", "destination": "/api" }
+    {
+      "source": "/api/cron/agent-report",
+      "destination": "/api/agent"
+    },
+    {
+      "source": "/api/cron/week-picks",
+      "destination": "/api/agent"
+    },
+    {
+      "source": "/api/cron/warm",
+      "destination": "/api/agent"
+    },
+    {
+      "source": "/api/(.*)",
+      "destination": "/api"
+    },
+    {
+      "source": "/leagues",
+      "destination": "/api"
+    },
+    {
+      "source": "/league/(.*)",
+      "destination": "/api"
+    },
+    {
+      "source": "/predict",
+      "destination": "/api"
+    },
+    {
+      "source": "/predict/(.*)",
+      "destination": "/api"
+    },
+    {
+      "source": "/scan",
+      "destination": "/api"
+    },
+    {
+      "source": "/scan/(.*)",
+      "destination": "/api"
+    },
+    {
+      "source": "/about",
+      "destination": "/api"
+    },
+    {
+      "source": "/how-it-works",
+      "destination": "/api"
+    },
+    {
+      "source": "/terms",
+      "destination": "/api"
+    },
+    {
+      "source": "/privacy",
+      "destination": "/api"
+    },
+    {
+      "source": "/contact",
+      "destination": "/api"
+    },
+    {
+      "source": "/sitemap.xml",
+      "destination": "/api"
+    },
+    {
+      "source": "/matches/:id",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/2plus-scan",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/ask",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/blend-bets",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/blend-bets-high",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/corner-generator",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/england-2plus",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/england-blend",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/england-blend-high",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/europe-domestic",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/europe-strongest",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/event-generator",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/odds-generator",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/props-finder",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/roi",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/safe-bets",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/standout-teams",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/team-2plus",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/track-record",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/vip",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/api"
+    }
   ],
   "crons": [
-    { "path": "/api/cron/warm", "schedule": "0 * * * *" },
-    { "path": "/api/cron/telegram-push", "schedule": "15 * * * *" }
+    {
+      "path": "/api/cron/warm",
+      "schedule": "0 * * * *"
+    },
+    {
+      "path": "/api/cron/telegram-push",
+      "schedule": "15 * * * *"
+    }
   ],
   "headers": [
     {
       "source": "/assets/(.*)",
-      "headers": [{ "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }]
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
     },
     {
       "source": "/(index.html)?",
-      "headers": [{ "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" }]
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
     },
     {
       "source": "/sw.js",
-      "headers": [{ "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" }]
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
     }
   ]
 }

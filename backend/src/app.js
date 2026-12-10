@@ -4,7 +4,7 @@ import rateLimit from "express-rate-limit";
 import fixturesRouter from "./routes/fixtures.js";
 import analyzeRouter from "./routes/analyze.js";
 import predictRouter, { warmTeamIndex } from "./routes/predict.js";
-import seoRouter from "./routes/seo.js";
+import seoRouter, { notFoundPage } from "./routes/seo.js";
 import telegramRouter from "./routes/telegram.js";
 import agentReportRouter from "./routes/agentReport.js";
 import { cacheStats } from "./services/cache.js";
@@ -248,6 +248,12 @@ app.get("/api/cron/warm", async (req, res) => {
     return res.status(202).json({ started: true });
   }
   res.json(await runWarm(base));
+});
+
+// Anything unmatched: JSON 404 for the API, a real HTML 404 page otherwise.
+app.use((req, res) => {
+  if (req.path.startsWith("/api/")) return res.status(404).json({ error: "Not found" });
+  notFoundPage(req, res);
 });
 
 app.use((err, req, res, _next) => {

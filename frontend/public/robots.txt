@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://football-app-six.vercel.app/sitemap.xml
+Sitemap: https://footform.app/sitemap.xml

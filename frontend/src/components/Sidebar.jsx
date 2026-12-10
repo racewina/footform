@@ -477,6 +477,23 @@ export default function Sidebar({ selectedId, onSelect, date, onDateChange, mobi
           )}
 
         </nav>
+
+        {/* Site-wide footer: trust pages (server-rendered) + responsible gambling.
+            Same wording as the footer on the SEO pages (backend/src/routes/seo.js). */}
+        <footer style={styles.footer}>
+          <nav style={styles.footLinks} aria-label="About FootForm">
+            <a href="/about" style={styles.footLink}>About</a>
+            <a href="/how-it-works" style={styles.footLink}>How the model works</a>
+            <a href="/terms" style={styles.footLink}>Terms</a>
+            <a href="/privacy" style={styles.footLink}>Privacy</a>
+            <a href="/contact" style={styles.footLink}>Contact</a>
+          </nav>
+          <p style={styles.footRg}>
+            18+ only — or the legal age where you live. Model estimates, not tips or guarantees: most bets lose.
+            Never stake more than you can afford to lose.{" "}
+            <a href="https://www.gamblingtherapy.org/" target="_blank" rel="noopener noreferrer" style={styles.footLink}>Need help? GamblingTherapy.org</a>
+          </p>
+        </footer>
       </aside>
     </>
   );
@@ -540,5 +557,9 @@ const styles = {
   itemName: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   tierBadge: { fontSize: 10, color: "var(--text3)", border: "1px solid var(--border)", borderRadius: 4, padding: "1px 5px" },
   muted: { color: "var(--text3)", fontSize: 13, padding: "6px 10px" },
+  footer: { marginTop: "auto", padding: "14px 16px 18px", borderTop: "1px solid var(--border)" },
+  footLinks: { display: "flex", flexWrap: "wrap", gap: "4px 12px", marginBottom: 8 },
+  footLink: { fontSize: 12, color: "var(--text2)", textDecoration: "none" },
+  footRg: { fontSize: 11, lineHeight: 1.45, color: "var(--text3)", margin: 0 },
   error: { color: "var(--loss)", fontSize: 13, padding: "6px 10px" },
 };

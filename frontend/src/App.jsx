@@ -8,7 +8,6 @@ import ResultsPage from "./pages/ResultsPage";
 import SafeBetsPage from "./pages/SafeBetsPage";
 import VipBetPage from "./pages/VipBetPage";
 import EuropeStrongestPage from "./pages/EuropeStrongestPage";
-import ValueBetsPage from "./pages/ValueBetsPage";
 import PropsFinderPage from "./pages/PropsFinderPage";
 import OddsGeneratorPage from "./pages/OddsGeneratorPage";
 import CornerGeneratorPage from "./pages/CornerGeneratorPage";
@@ -18,6 +17,7 @@ import BlendBetsPage from "./pages/BlendBetsPage";
 import ToolGate from "./components/ToolGate";
 import RoiPage from "./pages/RoiPage";
 import PullToRefresh from "./components/PullToRefresh";
+import { pathFor, parseLocation } from "./routes";
 import "./index.css";
 
 const queryClient = new QueryClient({
@@ -28,12 +28,16 @@ const spinnerCSS = `
 @keyframes spin { to { transform: rotate(360deg); } }
 `;
 
+// Where the address bar says to start (path, ?date=, ?match=), read once.
+const initialLocation = typeof window !== "undefined" ? parseLocation() : { view: "today", date: null, match: null };
+
 export default function App() {
-  const [selectedLeague, setSelectedLeague] = useState("today");
+  const [selectedLeague, setSelectedLeague] = useState(initialLocation.view);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   // App-wide viewed date, shared by the sidebar's date selector and the fixtures
   // view, so picking a day in either keeps the whole app on that day.
   const [viewDate, setViewDate] = useState(() => {
+    if (initialLocation.date) return initialLocation.date;
     const d = new Date();
     d.setHours(0, 0, 0, 0);
     return d;
@@ -48,16 +52,16 @@ export default function App() {
 
   // A specific match to scroll to + highlight when we land on a league via a deep
   // link (from a shared /predict page or an SEO page). Cleared on any manual nav.
-  const [focusMatch, setFocusMatch] = useState(null);
+  const [focusMatch, setFocusMatch] = useState(initialLocation.match);
 
   const navigate = (id) => {
     if (String(id) === String(selectedLeague)) return;
     setNavStack((s) => [...s, selectedLeague]);
     setSelectedLeague(id);
     setFocusMatch(null);
-    // One browser history entry per forward navigation (same URL, no reload) so
-    // a system/gesture back pops it and fires popstate.
-    window.history.pushState({ ff: true }, "");
+    // One browser history entry per forward navigation, at the view's own URL, so
+    // a system/gesture back pops it (popstate) and the address is shareable.
+    window.history.pushState({ ff: true }, "", pathFor(id, viewDate));
   };
 
   // Open a specific fixture from a VIP / Safe Bets card: jump to its league's
@@ -74,31 +78,22 @@ export default function App() {
     if (String(leagueId) !== String(selectedLeague)) {
       setNavStack((s) => [...s, selectedLeague]);
       setSelectedLeague(String(leagueId));
-      window.history.pushState({ ff: true }, "");
+      window.history.pushState({ ff: true }, "", pathFor(String(leagueId), kickoff ? new Date(kickoff * 1000) : viewDate, matchId));
     }
     setFocusMatch(matchId ? String(matchId) : null);
   };
 
-  // Deep link: /?league=<id>&date=<YYYY-MM-DD>&match=<fixtureId> opens that
-  // league's fixtures on that date and focuses the match — so "Open in the live
-  // app" from a shared prediction lands ON the fixture, not the full Today list.
-  // Read once on mount, then tidy the address bar back to "/".
+  // Keep the address bar in step with what's on screen (view, date, focused
+  // match) without adding history entries — so the URL can be copied and shared at
+  // any moment, and a reload reopens the same view. The initial deep link
+  // (/matches/39?date=…&match=…, or an old /?league=39&… link) is read above and
+  // normalised here.
   useEffect(() => {
-    const q = new URLSearchParams(window.location.search);
-    const lg = q.get("league");
-    if (!lg) return;
-    setSelectedLeague(lg);
-    const dt = q.get("date");
-    if (dt && /^\d{4}-\d{2}-\d{2}$/.test(dt)) {
-      const [y, m, d] = dt.split("-").map(Number);
-      const nd = new Date(y, m - 1, d);
-      nd.setHours(0, 0, 0, 0);
-      setViewDate(nd);
+    const want = pathFor(selectedLeague, viewDate, focusMatch);
+    if (want !== window.location.pathname + window.location.search) {
+      window.history.replaceState(window.history.state, "", want);
     }
-    const mt = q.get("match");
-    if (mt) setFocusMatch(mt);
-    window.history.replaceState({}, "", "/");
-  }, []);
+  }, [selectedLeague, viewDate, focusMatch]);
   // Both the system back and our button flow through popstate, so there's a
   // single source of truth and no divergence.
   const goBack = () => {
@@ -177,8 +172,6 @@ export default function App() {
               ? <ToolGate title="England Blend 10–50"><BlendBetsPage scope="england" band="high" onOpenFixture={openFixture} /></ToolGate>
             : selectedLeague === "roi"
               ? <RoiPage />
-            : selectedLeague === "value"
-              ? <ValueBetsPage />
               : selectedLeague === "vip"
               ? <VipBetPage onOpenFixture={openFixture} />
               : selectedLeague === "safebets"
@@ -215,7 +208,6 @@ const LEAGUE_NAMES = {
   "blend-high": { name: "Blend Bets 10–50", flag: "🔀" },
   "blend-england": { name: "England Blend Bets", flag: "🏴󠁧󠁢󠁥󠁮󠁧󠁿" },
   "blend-england-high": { name: "England Blend 10–50", flag: "🏴󠁧󠁢󠁥󠁮󠁧󠁿" },
-  "value": { name: "Value Bets", flag: "📈" },
   "roi": { name: "ROI Tracker", flag: "💹" },
   "39": { name: "Premier League", flag: "🏴󠁧󠁢󠁥󠁮󠁧󠁿" },
   "40": { name: "Championship", flag: "🏴󠁧󠁢󠁥󠁮󠁧󠁿" },
