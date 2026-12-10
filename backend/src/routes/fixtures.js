@@ -3508,7 +3508,9 @@ router.get("/europe-strongest", async (req, res) => {
 
   const cacheKey = `europe-strongest:${includeFinished ? "rec" : "live"}:${targetDate}:${tz || "server"}`;
   const cached = await sharedGet(cacheKey, TTL.SLATE);
-  if (cached) return res.json({ ...cached, fromCache: true });
+  // An empty frozen scan (stored before the guard below existed) is ignored and
+  // rebuilt — rebuilding a genuinely quiet day is cheap.
+  if (cached && cached.leaguesScanned > 0) return res.json({ ...cached, fromCache: true });
 
   try {
     // Only European leagues playing that day, minus the excluded countries.
