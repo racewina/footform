@@ -19,7 +19,7 @@ const TABS = [
   { key: "markets", label: "Markets" },
 ];
 
-export default function MatchCentre({ fixture }) {
+export default function MatchCentre({ fixture, flush = false }) {
   const [tab, setTab] = useState("table");
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ["centre", fixture.id],
@@ -36,7 +36,7 @@ export default function MatchCentre({ fixture }) {
   const cur = noTable && tab === "table" ? "matches" : tab;
 
   return (
-    <div style={s.wrap}>
+    <div style={flush ? { ...s.wrap, margin: 0, background: "var(--bg2)", flexShrink: 0 } : s.wrap}>
       <div style={s.tabs} role="tablist">
         {tabs.map((t) => (
           <button key={t.key} role="tab" aria-selected={cur === t.key}

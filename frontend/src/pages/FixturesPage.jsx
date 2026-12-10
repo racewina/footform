@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import MatchCentre from "../components/MatchCentre.jsx";
+import { useFollows } from "../follows";
 
 function ymd(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -210,7 +211,8 @@ function tint(hex) {
   return `rgba(${r},${g},${b},0.16)`;
 }
 
-export default function FixturesPage({ leagueId, date, onDateChange, focusMatchId }) {
+export default function FixturesPage({ leagueId, date, onDateChange, focusMatchId, onOpenMatch, liveView = false }) {
+  const follows = useFollows();
   // The viewed date is app-wide (shared with the sidebar's date selector), so
   // picking a day in either place keeps the whole app in sync.
   const setDate = onDateChange;
@@ -218,7 +220,7 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
   const [filterSide, setFilterSide] = useState("either"); // either | home | away (team-side markets)
   const sideApplies = Boolean(FILTER_BY_KEY[filterMarket]?.sides);
   const effSide = sideApplies ? filterSide : "either";
-  const [statusFilter, setStatusFilter] = useState("all"); // all | live | upcoming | finished
+  const [statusFilter, setStatusFilter] = useState(liveView ? "live" : "all"); // all | live | upcoming | finished
   const [withinFilter, setWithinFilter] = useState("all"); // all | 3 | 6 | 12 (hours, today only)
   const [hourFilter, setHourFilter] = useState("all");     // "all" | 0..23 — kickoff-hour bucket
   // Multi-select: an array of league ids. Empty = all leagues.
@@ -272,7 +274,9 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
     // A busy day returns progressively (partial slate + remaining leagues still
     // building server-side). Poll until it's complete so the rest fill in on
     // their own instead of the user having to reload.
-    refetchInterval: (query) => (query.state.data?.partial ? 4000 : false),
+    // The Live view also re-reads the list every minute so kick-offs and full-
+    // times move between Live / Upcoming / Finished without a reload.
+    refetchInterval: (query) => (query.state.data?.partial ? 4000 : liveView ? 60000 : false),
   });
 
   // Live scores overlay (polled every 30s). Only relevant when viewing today.
@@ -405,7 +409,19 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
   };
   // If the chosen bucket empties out (e.g. the last live match ends), fall back
   // to All so the view is never mysteriously blank.
-  const effStatus = statusFilter !== "all" && statusCounts[statusFilter] === 0 ? "all" : statusFilter;
+  // The Live view falls back to the next kick-offs rather than the whole day.
+  const effStatus = statusFilter !== "all" && statusCounts[statusFilter] === 0
+    ? (liveView && statusFilter === "live" && statusCounts.upcoming > 0 ? "upcoming" : "all")
+    : statusFilter;
+  const liveEmpty = liveView && statusFilter === "live" && statusCounts.live === 0;
+
+  // "My matches": today's fixtures for followed teams / leagues (before filters).
+  const myMatches = leagueId === "today" && !liveView && follows.count
+    ? groups
+        .flatMap((g) => g.fixtures.map((fx) => ({ fx, league: g.league, season: g.season })))
+        .filter((x) => follows.isMine(x.fx, x.league))
+        .sort((a, b) => (a.fx.startTimestamp ?? Infinity) - (b.fx.startTimestamp ?? Infinity))
+    : null;
 
   // Leagues offered in the filter dropdown. A league qualifies only if it has a
   // match that survives BOTH active filters — the "within" window AND the status
@@ -548,6 +564,13 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
           >
             ⓘ
           </button>
+        </div>
+      ) : liveView ? (
+        <div className="ff-datebar" style={styles.dateBar}>
+          <div style={styles.liveBanner}>
+            <span className="ff-live-dot" style={styles.liveBannerDot} aria-hidden="true" />
+            <span>{liveEmpty ? "Nothing live right now — next kick-offs below" : `${statusCounts.live} live · scores update every 30 seconds`}</span>
+          </div>
         </div>
       ) : (
       <div className="ff-datebar" style={styles.dateBar}>
@@ -815,6 +838,28 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
 
       <div className="ff-list" style={styles.list}>
         {showLoading && <Spinner />}
+        {!showLoading && myMatches && (
+          <div style={styles.myStrip}>
+            <div style={styles.myStripHead}>★ My matches{myMatches.length ? ` · ${myMatches.length}` : ""}</div>
+            {myMatches.length ? (
+              <div className="ff-mystrip" style={styles.myStripRow}>
+                {myMatches.map(({ fx, league, season }) => {
+                  const lv = liveMap.get(fx.id);
+                  const score = lv ? `${lv.home ?? 0}–${lv.away ?? 0}` : fx.homeScore != null && fx.awayScore != null ? `${fx.homeScore}–${fx.awayScore}` : null;
+                  const time = fx.startTimestamp ? new Date(fx.startTimestamp * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : "";
+                  return (
+                    <button key={fx.id} style={styles.myTile} onClick={() => onOpenMatch?.(fx, league, season)}>
+                      <span style={styles.myTileTeams}>{teamCode(fx.homeTeam)} <b>{score || "v"}</b> {teamCode(fx.awayTeam)}</span>
+                      <span style={{ ...styles.myTileMeta, ...(lv ? { color: "var(--loss)" } : {}) }}>{lv ? liveLabel(lv) : time} · {league.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div style={styles.myStripEmpty}>No matches on this day for the teams and leagues you follow.</div>
+            )}
+          </div>
+        )}
         {!showLoading && isPartial && (
           <div style={styles.partialNote}>
             <span style={styles.partialDot} aria-hidden="true" />
@@ -854,6 +899,7 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
               focused={String(fx.id) === String(focusMatchId)}
               showLeague
               multiDay={multiDay}
+              onOpenMatch={onOpenMatch}
             />
           ))}
 
@@ -863,6 +909,13 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
               <span style={{ fontSize: 16 }}>{g.league.flag}</span>
               <span style={styles.groupTitle}>{g.league.name}</span>
               <span style={styles.groupCount}>{g.fixtures.length}</span>
+              <button
+                style={{ ...styles.followBtn, ...(follows.isLeague(g.league.id) ? styles.followBtnOn : {}), marginLeft: "auto" }}
+                onClick={() => follows.toggleLeague(g.league)}
+                aria-pressed={follows.isLeague(g.league.id)}
+              >
+                {follows.isLeague(g.league.id) ? "★ Following" : "☆ Follow league"}
+              </button>
             </div>
             {g.fixtures.map((fx) => (
               <FixtureCard
@@ -873,6 +926,7 @@ export default function FixturesPage({ leagueId, date, onDateChange, focusMatchI
                 highlight={filterMarket}
                 live={liveMap.get(fx.id)}
                 focused={String(fx.id) === String(focusMatchId)}
+                onOpenMatch={onOpenMatch}
               />
             ))}
           </div>
@@ -906,45 +960,101 @@ function SheetChip({ on, onClick, children }) {
   );
 }
 
-function FixtureCard({ fixture, league, season, highlight, showLeague, live, focused, multiDay }) {
-  const [open, setOpen] = useState(!!focused); // a deep-linked match opens expanded
+// The 1X2 bar + market chips (shared by the card and the match page).
+function PredictionBlock({ fixture, highlight }) {
+  const p = fixture.prediction;
+  if (!p?.markets) return null;
+  const favSide = (p.home ?? 0) >= (p.away ?? 0) ? "home" : "away";
+  // Colour by likelihood, not by home/away: the more-likely side is green,
+  // the other red, the draw amber — so the favourite always reads green.
+  const favColor = (side) => (favSide === side ? "var(--win)" : "var(--loss)");
+  const winnerHit = fixture.grade?.grades?.winner?.hit;
+  const tick = (h) => h == null ? null : <span style={{ color: h ? "var(--win)" : "var(--loss)", marginLeft: 3 }}>{h ? "✓" : "✗"}</span>;
+  return (
+    <div style={styles.aPredWrap}>
+      <div style={styles.aBar}>
+        <div style={{ flexGrow: p.home || 0, background: favColor("home") }} title={`Home win ${p.home}%`} />
+        <div style={{ flexGrow: p.draw || 0, background: "var(--draw)" }} title={`Draw ${p.draw}%`} />
+        <div style={{ flexGrow: p.away || 0, background: favColor("away") }} title={`Away win ${p.away}%`} />
+      </div>
+      <div style={styles.aBarLabels}>
+        <span style={{ ...styles.aBarLabel, ...(highlight === "win" && favSide === "home" ? styles.aBarLabelHi : {}) }}>
+          {teamCode(fixture.homeTeam)} <b style={{ color: favColor("home") }}>{p.home}%</b>{favSide === "home" && tick(winnerHit)}
+        </span>
+        <span style={{ ...styles.aBarLabel, justifyContent: "center" }}>Draw <b style={{ color: "var(--text2)" }}>{p.draw}%</b></span>
+        <span style={{ ...styles.aBarLabel, justifyContent: "flex-end", ...(highlight === "win" && favSide === "away" ? styles.aBarLabelHi : {}) }}>
+          {teamCode(fixture.awayTeam)} <b style={{ color: favColor("away") }}>{p.away}%</b>{favSide === "away" && tick(winnerHit)}
+        </span>
+      </div>
+      <div className="ff-achips" style={styles.aChips}>
+        {highlight === "dc" ? (
+          // DC selected: show both covers on the card (graded ✓/✗ once played).
+          <>
+            <AChip label={`${teamCode(fixture.homeTeam)} or draw`} val={p.markets.dc1x} hit={fixture.grade?.grades?.dc1x?.hit} active />
+            <AChip label={`Draw or ${teamCode(fixture.awayTeam)}`} val={p.markets.dcx2} hit={fixture.grade?.grades?.dcx2?.hit} active />
+          </>
+        ) : highlight === "onePlus" || highlight === "twoPlus" ? (() => {
+          // Selecting a team-goals market surfaces each side's scoring
+          // probability right on the card, so the model's strength read is
+          // visible without expanding (a strong scorer reads far higher).
+          const two = highlight === "twoPlus";
+          const suf = two ? "2+ goals" : "1+ goal";
+          return (
+            <>
+              <AChip label={`${teamCode(fixture.homeTeam)} ${suf}`} val={two ? p.markets.home2Plus : p.markets.home1Plus} active />
+              <AChip label={`${teamCode(fixture.awayTeam)} ${suf}`} val={two ? p.markets.away2Plus : p.markets.away1Plus} active />
+            </>
+          );
+        })() : (
+          <>
+            <AChip label="Over 1.5" val={p.markets.over15} hit={fixture.grade?.grades?.over15?.hit} active={highlight === "over15"} />
+            <AChip label="Over 2.5" val={p.markets.over25} hit={fixture.grade?.grades?.over25?.hit} active={highlight === "over25"} />
+            <AChip label="Both score" val={p.markets.btts} hit={fixture.grade?.grades?.btts?.hit} active={highlight === "btts"} />
+          </>
+        )}
+        <AChip label="Exp. goals" raw={p.markets.expectedGoals} />
+      </div>
+    </div>
+  );
+
+}
+
+// Who's playing + kickoff/score, shared by the card head and the match page.
+function liveOrTime(fixture, live, kickoff) {
+  if (live) {
+    return (
+      <span style={styles.aLiveWrap}>
+        <span style={styles.aScore}>{live.home ?? 0}–{live.away ?? 0}</span>
+        <span style={styles.aLiveTag}><span style={styles.aLiveDot} />{liveLabel(live)}</span>
+      </span>
+    );
+  }
+  if (fixture.homeScore != null && fixture.awayScore != null) return <span style={styles.aScore}>{fixture.homeScore}–{fixture.awayScore}</span>;
+  return <span style={styles.aTime}>{kickoff}</span>;
+}
+
+// A match in a list: teams, kickoff/score, the model's 1X2 and headline markets.
+// Kept short on purpose — tapping it opens the full match page (Match Centre,
+// players, corners, analysis).
+function FixtureCard({ fixture, league, season, highlight, showLeague, live, focused, multiDay, onOpenMatch }) {
   const rootRef = useRef(null);
   const [ring, setRing] = useState(false);
-  // Deep link (from a shared /predict or SEO page): scroll this match into view,
-  // expand it, and flash a highlight so it's obvious which one was opened.
+  // Deep link (from a shared /predict or SEO page): scroll this match into view
+  // and flash a highlight so it's obvious which one was opened.
   useEffect(() => {
     if (!focused) return;
     const t0 = setTimeout(() => {
       rootRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-      setOpen(true);
       setRing(true);
     }, 60);
     const t1 = setTimeout(() => setRing(false), 3000);
     return () => { clearTimeout(t0); clearTimeout(t1); };
   }, [focused]);
-  const [showAnalysis, setShowAnalysis] = useState(false);
-  const [showPlayers, setShowPlayers] = useState(false);
-  const [showCorners, setShowCorners] = useState(false);
-  const [showCentre, setShowCentre] = useState(false);
-  const p = fixture.prediction;
   const kickoff = fixture.startTimestamp
     ? new Date(fixture.startTimestamp * 1000).toLocaleString(undefined, { ...(multiDay ? { weekday: "short" } : {}), hour: "2-digit", minute: "2-digit" })
     : "--:--";
-
-  // Player props for every league. The rates come from each player's season
-  // stats: for club leagues that's the SAME season as the fixture, so we use it
-  // directly. For national-team (World Cup) matches the players' meaningful
-  // sample is their CLUB season — the year before the tournament (e.g. 2025 for
-  // "2026") — so we step back one year there.
-  const isWorldCup = String(league?.id) === String(WORLD_CUP_ID);
-  const propsSeason = isWorldCup ? Number(season) - 1 : Number(season);
-  // Some leagues (e.g. club friendlies) opt out of player props — squads and
-  // minutes there are too unreliable to price.
-  const canShowPlayers = Number.isFinite(propsSeason) && !!fixture.id && !league?.noProps && !fixture.predictionPending;
-  // Corners apply to any match with both team ids (data coverage permitting).
-  const canShowCorners = !!(fixture.id && fixture.homeTeam?.id && fixture.awayTeam?.id) && !fixture.predictionPending;
-  // Match Centre: tables, recent matches + H2H, market numbers (any match with both teams).
-  const canShowCentre = !!(fixture.id && fixture.homeTeam?.id && fixture.awayTeam?.id);
+  const open = () => onOpenMatch?.(fixture, league, season);
+  const canOpen = !!(onOpenMatch && fixture.id);
 
   return (
     <div ref={rootRef} style={{ ...styles.card, ...(ring ? styles.cardFocused : {}) }}>
@@ -994,49 +1104,26 @@ function FixtureCard({ fixture, league, season, highlight, showLeague, live, foc
         </div>
       )}
       <div
-        role="button"
-        tabIndex={0}
-        className="ff-cardhead"
-        style={styles.cardHead}
-        onClick={() => setOpen((o) => !o)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            setOpen((o) => !o);
-          }
-        }}
+        role={canOpen ? "button" : undefined}
+        tabIndex={canOpen ? 0 : undefined}
+        className={canOpen ? "ff-cardhead" : undefined}
+        style={{ ...styles.cardHead, ...(canOpen ? { cursor: "pointer" } : {}) }}
+        onClick={canOpen ? open : undefined}
+        onKeyDown={canOpen ? (e) => {
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+        } : undefined}
+        aria-label={canOpen ? `Open ${fixture.homeTeam?.name || "home"} vs ${fixture.awayTeam?.name || "away"}` : undefined}
       >
         <div style={styles.aTeam}>
           {fixture.homeTeam?.logo && <img src={fixture.homeTeam.logo} alt="" width={22} height={22} style={styles.aLogo} onError={(e) => (e.target.style.visibility = "hidden")} />}
           <span style={styles.aTeamName}>{fixture.homeTeam?.name || "TBD"}</span>
         </div>
-        <div style={styles.aCenter}>
-          {live
-            ? (
-              <span style={styles.aLiveWrap}>
-                <span style={styles.aScore}>{live.home ?? 0}–{live.away ?? 0}</span>
-                <span style={styles.aLiveTag}><span style={styles.aLiveDot} />{liveLabel(live)}</span>
-              </span>
-            )
-            : fixture.homeScore != null && fixture.awayScore != null
-            ? <span style={styles.aScore}>{fixture.homeScore}–{fixture.awayScore}</span>
-            : <span style={styles.aTime}>{kickoff}</span>}
-          <span style={styles.chevron}>{open ? "▲" : "▼"}</span>
-        </div>
+        <div style={styles.aCenter}>{liveOrTime(fixture, live, kickoff)}</div>
         <div style={{ ...styles.aTeam, ...styles.aTeamRight }}>
           <span style={styles.aTeamName}>{fixture.awayTeam?.name || "TBD"}</span>
           {fixture.awayTeam?.logo && <img src={fixture.awayTeam.logo} alt="" width={22} height={22} style={styles.aLogo} onError={(e) => (e.target.style.visibility = "hidden")} />}
         </div>
       </div>
-
-      {showAnalysis && p?.markets && (
-        <AnalysisModal
-          fixture={fixture}
-          league={league}
-          prediction={p}
-          onClose={() => setShowAnalysis(false)}
-        />
-      )}
 
       {fixture.predictionPending && (
         <div style={styles.predPending}>
@@ -1044,131 +1131,176 @@ function FixtureCard({ fixture, league, season, highlight, showLeague, live, foc
         </div>
       )}
 
-      {p?.markets && (() => {
-        const favSide = (p.home ?? 0) >= (p.away ?? 0) ? "home" : "away";
-        // Colour by likelihood, not by home/away: the more-likely side is green,
-        // the other red, the draw amber — so the favourite always reads green.
-        const favColor = (side) => (favSide === side ? "var(--win)" : "var(--loss)");
-        const winnerHit = fixture.grade?.grades?.winner?.hit;
-        const tick = (h) => h == null ? null : <span style={{ color: h ? "var(--win)" : "var(--loss)", marginLeft: 3 }}>{h ? "✓" : "✗"}</span>;
-        return (
-          <div style={styles.aPredWrap}>
-            <div style={styles.aBar}>
-              <div style={{ flexGrow: p.home || 0, background: favColor("home") }} title={`Home win ${p.home}%`} />
-              <div style={{ flexGrow: p.draw || 0, background: "var(--draw)" }} title={`Draw ${p.draw}%`} />
-              <div style={{ flexGrow: p.away || 0, background: favColor("away") }} title={`Away win ${p.away}%`} />
-            </div>
-            <div style={styles.aBarLabels}>
-              <span style={{ ...styles.aBarLabel, ...(highlight === "win" && favSide === "home" ? styles.aBarLabelHi : {}) }}>
-                {teamCode(fixture.homeTeam)} <b style={{ color: favColor("home") }}>{p.home}%</b>{favSide === "home" && tick(winnerHit)}
-              </span>
-              <span style={{ ...styles.aBarLabel, justifyContent: "center" }}>Draw <b style={{ color: "var(--text2)" }}>{p.draw}%</b></span>
-              <span style={{ ...styles.aBarLabel, justifyContent: "flex-end", ...(highlight === "win" && favSide === "away" ? styles.aBarLabelHi : {}) }}>
-                {teamCode(fixture.awayTeam)} <b style={{ color: favColor("away") }}>{p.away}%</b>{favSide === "away" && tick(winnerHit)}
-              </span>
-            </div>
-            <div className="ff-achips" style={styles.aChips}>
-              {highlight === "dc" ? (
-                // DC selected: show both covers on the card (graded ✓/✗ once played).
-                <>
-                  <AChip label={`${teamCode(fixture.homeTeam)} or draw`} val={p.markets.dc1x} hit={fixture.grade?.grades?.dc1x?.hit} active />
-                  <AChip label={`Draw or ${teamCode(fixture.awayTeam)}`} val={p.markets.dcx2} hit={fixture.grade?.grades?.dcx2?.hit} active />
-                </>
-              ) : highlight === "onePlus" || highlight === "twoPlus" ? (() => {
-                // Selecting a team-goals market surfaces each side's scoring
-                // probability right on the card, so the model's strength read is
-                // visible without expanding (a strong scorer reads far higher).
-                const two = highlight === "twoPlus";
-                const suf = two ? "2+ goals" : "1+ goal";
-                return (
-                  <>
-                    <AChip label={`${teamCode(fixture.homeTeam)} ${suf}`} val={two ? p.markets.home2Plus : p.markets.home1Plus} active />
-                    <AChip label={`${teamCode(fixture.awayTeam)} ${suf}`} val={two ? p.markets.away2Plus : p.markets.away1Plus} active />
-                  </>
-                );
-              })() : (
-                <>
-                  <AChip label="Over 1.5" val={p.markets.over15} hit={fixture.grade?.grades?.over15?.hit} active={highlight === "over15"} />
-                  <AChip label="Over 2.5" val={p.markets.over25} hit={fixture.grade?.grades?.over25?.hit} active={highlight === "over25"} />
-                  <AChip label="Both score" val={p.markets.btts} hit={fixture.grade?.grades?.btts?.hit} active={highlight === "btts"} />
-                </>
-              )}
-              <AChip label="Exp. goals" raw={p.markets.expectedGoals} />
-            </div>
-          </div>
-        );
-      })()}
+      <PredictionBlock fixture={fixture} highlight={highlight} />
 
-      {canShowCentre && (
-        <div style={styles.actionRow}>
-          <button
-            style={{ ...styles.actionBtn, ...(showCentre ? styles.actionBtnActive : {}) }}
-            onClick={() => setShowCentre((v) => !v)}
-            aria-expanded={showCentre}
-          >
-            <span aria-hidden="true">📊</span> Match Centre <span style={{ color: "var(--text3)" }}>· table, form, H2H</span>
-          </button>
+      {canOpen && (
+        <button className="ff-openmatch" style={styles.openMatch} onClick={open}>
+          <span>Match Centre · Players · Corners · Analysis</span>
+          <span aria-hidden="true" style={styles.openMatchChev}>›</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+const MATCH_TABS = [
+  { key: "prediction", label: "Prediction" },
+  { key: "centre", label: "Match Centre" },
+  { key: "players", label: "Players" },
+  { key: "corners", label: "Corners" },
+];
+
+async function fetchMatch(id) {
+  const res = await fetch(`/api/match/${id}?tz=${encodeURIComponent(TZ)}`);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `Failed (${res.status})`);
+  }
+  return res.json();
+}
+
+// The full page for one match (/match/<id>): header with both teams (followable),
+// then Prediction / Match Centre / Players / Corners tabs. Opened from a card it
+// renders instantly from the card's data; opened from a link it loads the match.
+export function MatchPage({ matchId, initial, onOpenLeague }) {
+  // A card whose prediction was still loading is refreshed here until it lands.
+  const needsFetch = !initial || !!initial.fixture?.predictionPending;
+  const { data, isLoading, isError, error } = useQuery({
+    queryKey: ["match", String(matchId)],
+    queryFn: () => fetchMatch(matchId),
+    enabled: needsFetch,
+    staleTime: 2 * 60 * 1000,
+    refetchInterval: (q) => (q.state.data?.fixture?.predictionPending ? 5000 : false),
+  });
+  const src = (needsFetch && data) || initial || data;
+  const fixture = src?.fixture;
+  const league = src?.league;
+  const season = src?.season;
+  const liveMap = useLiveMap();
+  const follows = useFollows();
+  const [tab, setTab] = useState("prediction");
+  const [showAnalysis, setShowAnalysis] = useState(false);
+  useEffect(() => { setTab("prediction"); setShowAnalysis(false); }, [matchId]);
+
+  if (!fixture) {
+    return (
+      <div style={styles.page}>
+        <div style={styles.list}>
+          {isLoading && <Spinner />}
+          {isError && <p style={styles.error}>{error.message}</p>}
         </div>
-      )}
-      {canShowCentre && showCentre && <MatchCentre fixture={fixture} />}
+      </div>
+    );
+  }
 
-      {(canShowPlayers || canShowCorners || p?.markets) && (
-        <div className="ff-actionrow" style={styles.actionRow}>
-          {canShowPlayers && (
-            <button
-              style={{ ...styles.actionBtn, ...(showPlayers ? styles.actionBtnActive : {}) }}
-              onClick={() => setShowPlayers((s) => !s)}
-            >
-              <span aria-hidden="true">👤</span> Players
+  const p = fixture.prediction;
+  const live = liveMap.get(fixture.id);
+  const ko = fixture.startTimestamp ? new Date(fixture.startTimestamp * 1000) : null;
+  const kickoff = ko ? ko.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : "--:--";
+  const isWorldCup = String(league?.id) === String(WORLD_CUP_ID);
+  const propsSeason = isWorldCup ? Number(season) - 1 : Number(season);
+  const hasTeams = !!(fixture.id && fixture.homeTeam?.id && fixture.awayTeam?.id);
+  const canPlayers = Number.isFinite(propsSeason) && !!fixture.id && !league?.noProps && !fixture.predictionPending;
+  const canCorners = hasTeams && !fixture.predictionPending;
+  const tabs = MATCH_TABS.filter((t) =>
+    t.key === "prediction" ? true : t.key === "centre" ? hasTeams : t.key === "players" ? canPlayers : canCorners);
+
+  const teamCol = (team, side) => (
+    <div style={styles.mpTeam}>
+      {team?.logo
+        ? <img src={team.logo} alt="" width={48} height={48} style={styles.mpLogo} onError={(e) => (e.target.style.visibility = "hidden")} />
+        : <div style={{ width: 48, height: 48 }} />}
+      <span style={styles.mpTeamName}>{team?.name || "TBD"}</span>
+      {team?.id && (
+        <button
+          style={{ ...styles.followBtn, ...(follows.isTeam(team.id) ? styles.followBtnOn : {}) }}
+          onClick={() => follows.toggleTeam(team)}
+          aria-pressed={follows.isTeam(team.id)}
+          aria-label={`${follows.isTeam(team.id) ? "Unfollow" : "Follow"} ${team.name}`}
+        >
+          {follows.isTeam(team.id) ? "★ Following" : "☆ Follow"}
+        </button>
+      )}
+      <span style={styles.srOnly}>{side}</span>
+    </div>
+  );
+
+  return (
+    <div style={styles.page}>
+      <div style={styles.list}>
+        <div style={styles.mpHead}>
+          {league && (
+            <button style={styles.mpLeague} onClick={() => onOpenLeague?.(String(league.id), fixture.startTimestamp)}>
+              <span>{league.flag}</span>
+              <span>{league.country && league.country !== league.name ? `${league.country} · ` : ""}{league.name}</span>
+              <span aria-hidden="true">›</span>
             </button>
           )}
-          {canShowCorners && (
-            <button
-              style={{ ...styles.actionBtn, ...(showCorners ? styles.actionBtnActive : {}) }}
-              onClick={() => setShowCorners((s) => !s)}
-            >
-              <span aria-hidden="true">⛳</span> Corners
-            </button>
-          )}
-          {p?.markets && (
-            <button style={styles.actionBtn} onClick={() => setShowAnalysis(true)} aria-label="AI match analysis">
-              <span aria-hidden="true">🧠</span> Analysis
-            </button>
-          )}
-        </div>
-      )}
-
-      {canShowPlayers && showPlayers && (
-        <PlayerPropsSection fixtureId={fixture.id} propsSeason={propsSeason} isWorldCup={isWorldCup} highlight={highlight} />
-      )}
-
-      {canShowCorners && showCorners && (
-        <CornersSection fixture={fixture} />
-      )}
-
-      {open && p?.markets && (
-        <div style={styles.aExpandGoals}>
-          <div style={styles.teamGoals}>
-            <TeamGoals
-              name={fixture.homeTeam?.shortName || fixture.homeTeam?.name || "Home"}
-              onePlus={p.markets.home1Plus}
-              twoPlus={p.markets.home2Plus}
-              highlightOne={highlight === "onePlus"}
-              highlightTwo={highlight === "twoPlus"}
-            />
-            <TeamGoals
-              name={fixture.awayTeam?.shortName || fixture.awayTeam?.name || "Away"}
-              onePlus={p.markets.away1Plus}
-              twoPlus={p.markets.away2Plus}
-              highlightOne={highlight === "onePlus"}
-              highlightTwo={highlight === "twoPlus"}
-              last
-            />
+          <div style={styles.mpTeams}>
+            {teamCol(fixture.homeTeam, "Home")}
+            <div style={styles.mpCenter}>
+              {liveOrTime(fixture, live, kickoff)}
+              {ko && <span style={styles.mpDate}>{ko.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}</span>}
+            </div>
+            {teamCol(fixture.awayTeam, "Away")}
           </div>
         </div>
-      )}
 
-      {open && p && <PredictionDetail prediction={p} fixture={fixture} />}
+        {tabs.length > 1 && (
+          <div className="ff-mptabs" style={styles.mpTabs} role="tablist" aria-label="Match sections">
+            {tabs.map((t) => (
+              <button
+                key={t.key}
+                role="tab"
+                aria-selected={tab === t.key}
+                style={{ ...styles.mpTab, ...(tab === t.key ? styles.mpTabActive : {}) }}
+                onClick={() => setTab(t.key)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {tab === "prediction" && (
+          <div style={styles.card}>
+            {fixture.predictionPending && (
+              <div style={styles.predPending}><span style={styles.predPendingDot} /> Prediction loading…</div>
+            )}
+            {!p?.markets && !fixture.predictionPending && <p style={styles.empty}>No prediction for this match.</p>}
+            <div style={{ paddingTop: 12 }}><PredictionBlock fixture={fixture} /></div>
+            {p?.markets && (
+              <>
+                <div style={styles.aExpandGoals}>
+                  <div style={styles.teamGoals}>
+                    <TeamGoals name={fixture.homeTeam?.shortName || fixture.homeTeam?.name || "Home"} onePlus={p.markets.home1Plus} twoPlus={p.markets.home2Plus} />
+                    <TeamGoals name={fixture.awayTeam?.shortName || fixture.awayTeam?.name || "Away"} onePlus={p.markets.away1Plus} twoPlus={p.markets.away2Plus} last />
+                  </div>
+                </div>
+                <div style={{ ...styles.actionRow, paddingTop: 12 }}>
+                  <button style={styles.actionBtn} onClick={() => setShowAnalysis(true)} aria-label="AI match analysis">
+                    <span aria-hidden="true">🧠</span> Analysis
+                  </button>
+                </div>
+              </>
+            )}
+            {p && <PredictionDetail prediction={p} fixture={fixture} />}
+          </div>
+        )}
+        {tab === "centre" && hasTeams && <MatchCentre fixture={fixture} flush />}
+        {tab === "players" && canPlayers && (
+          <div style={styles.card}><PlayerPropsSection fixtureId={fixture.id} propsSeason={propsSeason} isWorldCup={isWorldCup} /></div>
+        )}
+        {tab === "corners" && canCorners && <div style={styles.card}><CornersSection fixture={fixture} /></div>}
+
+        {showAnalysis && p?.markets && (
+          <AnalysisModal fixture={fixture} league={league} prediction={p} onClose={() => setShowAnalysis(false)} />
+        )}
+
+        <p style={styles.listFoot}>
+          Model estimates only — not betting advice. Numbers can update up to 30&nbsp;minutes before kickoff as team news comes in.
+        </p>
+      </div>
     </div>
   );
 }
@@ -1584,7 +1716,7 @@ const styles = {
   euroTag: { fontSize: 11, color: "var(--text2)", background: "var(--bg3)", border: "1px solid var(--border)", borderRadius: 6, padding: "2px 7px", lineHeight: 1.4 },
   tagMuted: { opacity: 0.7, background: "transparent" },
   euroTagComp: { color: "var(--accent)", fontWeight: 700, marginRight: 2 },
-  predPending: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text3)", padding: "6px 0 2px" },
+  predPending: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text3)", padding: "4px 16px 10px" },
   predPendingDot: { width: 6, height: 6, borderRadius: 3, background: "var(--accent)", animation: "ffPulse 1.2s ease-in-out infinite" },
   backToNow: { marginLeft: 8, fontSize: 11, background: "none", border: "none", color: "var(--accent)", cursor: "pointer", padding: 0, textDecoration: "underline" },
   historyRecord: { fontSize: 12, fontWeight: 600, color: "var(--text)", marginTop: 2 },
@@ -1714,6 +1846,31 @@ const styles = {
   badge: { width: 18, height: 18, borderRadius: 4, fontSize: 11, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 },
   confidence: { fontSize: 11, textTransform: "capitalize", border: "1px solid", borderRadius: 6, padding: "3px 8px", whiteSpace: "nowrap" },
   actionRow: { display: "flex", gap: 6, padding: "0 16px 12px" },
+  openMatch: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%", padding: "9px 16px", borderTop: "1px solid var(--border)", fontSize: 12, color: "var(--text2)", textAlign: "left", background: "transparent" },
+  liveBanner: { flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, fontSize: 13, fontWeight: 600, color: "var(--text)", padding: "4px 0" },
+  liveBannerDot: { width: 8, height: 8, borderRadius: "50%", background: "var(--loss)" },
+  myStrip: { display: "flex", flexDirection: "column", gap: 8, flexShrink: 0 },
+  myStripHead: { fontSize: 12, fontWeight: 700, letterSpacing: 0.4, color: "var(--accent)", textTransform: "uppercase" },
+  myStripRow: { display: "flex", gap: 8, overflowX: "auto", paddingBottom: 2 },
+  myTile: { flex: "0 0 auto", display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 3, background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 10, padding: "8px 12px", textAlign: "left", maxWidth: 220 },
+  myTileTeams: { fontSize: 13.5, color: "var(--text)", whiteSpace: "nowrap" },
+  myTileMeta: { fontSize: 11, color: "var(--text3)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: 196 },
+  myStripEmpty: { fontSize: 12.5, color: "var(--text3)" },
+  openMatchChev: { fontSize: 18, lineHeight: 1, color: "var(--text3)" },
+  mpHead: { background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 12, padding: "12px 14px 16px", flexShrink: 0 },
+  mpLeague: { display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--text2)", background: "var(--bg3)", border: "1px solid var(--border)", borderRadius: 999, padding: "4px 10px", maxWidth: "100%", overflow: "hidden", whiteSpace: "nowrap" },
+  mpTeams: { display: "flex", alignItems: "flex-start", gap: 8, marginTop: 14 },
+  mpTeam: { flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 6, minWidth: 0, textAlign: "center" },
+  mpLogo: { objectFit: "contain" },
+  mpTeamName: { fontFamily: "var(--font-display)", fontWeight: 700, fontSize: 15, color: "var(--text)", lineHeight: 1.2, overflowWrap: "anywhere" },
+  mpCenter: { display: "flex", flexDirection: "column", alignItems: "center", gap: 4, paddingTop: 12, flexShrink: 0, minWidth: 70 },
+  mpDate: { fontSize: 11.5, color: "var(--text3)", whiteSpace: "nowrap" },
+  mpTabs: { display: "flex", gap: 4, overflowX: "auto", background: "var(--bg2)", border: "1px solid var(--border)", borderRadius: 10, padding: 3, flexShrink: 0 },
+  mpTab: { flex: "1 0 auto", fontSize: 13, fontWeight: 600, color: "var(--text2)", padding: "8px 12px", borderRadius: 8, whiteSpace: "nowrap" },
+  mpTabActive: { background: "var(--accent)", color: "#04121f" },
+  followBtn: { fontSize: 11.5, fontWeight: 600, color: "var(--text2)", background: "var(--bg3)", border: "1px solid var(--border)", borderRadius: 999, padding: "3px 10px", whiteSpace: "nowrap" },
+  followBtnOn: { color: "var(--accent)", border: "1px solid var(--accent)" },
+  srOnly: { position: "absolute", width: 1, height: 1, overflow: "hidden", clip: "rect(0 0 0 0)", whiteSpace: "nowrap" },
   actionBtn: { flex: "1 1 0", display: "flex", alignItems: "center", justifyContent: "center", gap: 5, fontSize: 12, color: "var(--text2)", background: "var(--bg3)", border: "1px solid var(--border)", borderRadius: 8, padding: "8px 6px" },
   actionBtnActive: { color: "var(--accent)", border: "1px solid var(--accent)", background: "var(--bg2)" },
   playerWrap: { borderTop: "1px solid var(--border)", padding: "12px 16px", display: "flex", flexDirection: "column", gap: 10 },

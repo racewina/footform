@@ -171,3 +171,32 @@ button {
   from { transform: translateY(24px); opacity: 0; }
   to { transform: translateY(0); opacity: 1; }
 }
+
+/* Phone bottom tab bar (Matches · Live · Picks · Tools · More). Hidden on
+   laptops, where the sidebar is always visible. */
+.ff-bottomnav { display: none; }
+@media (max-width: 768px) {
+  .ff-bottomnav {
+    display: flex;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 25;
+    background: var(--bg2);
+    border-top: 1px solid var(--border);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  /* Keep the page content clear of the bar. */
+  .app-main { padding-bottom: calc(58px + env(safe-area-inset-bottom)); }
+  .ff-navsheet {
+    animation: ffSheetUp 180ms ease-out;
+    padding-bottom: calc(66px + env(safe-area-inset-bottom)) !important;
+  }
+  .ff-openmatch { padding: 8px 14px !important; }
+}
+.ff-mystrip { scrollbar-width: none; }
+.ff-mystrip::-webkit-scrollbar { display: none; }
+.ff-mptabs { scrollbar-width: none; }
+.ff-mptabs::-webkit-scrollbar { display: none; }
+.ff-openmatch:hover { color: var(--text); background: var(--bg3) !important; }

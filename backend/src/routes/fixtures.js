@@ -2435,6 +2435,35 @@ async function buildMatchCentre(fixtureId) {
   };
 }
 
+// One match, in the same shape as a card in /fixtures/:leagueId — for the match
+// page (/match/<id>) when it's opened from a link rather than from a card. Looks
+// up the fixture's league + kickoff date, then reads that (cached) league day.
+router.get("/match/:fixtureId", async (req, res) => {
+  const fixtureId = String(req.params.fixtureId || "");
+  if (!/^\d+$/.test(fixtureId)) return res.status(400).json({ error: "Bad fixture id" });
+  const tz = req.query.tz;
+  try {
+    const key = `fx-teams:${fixtureId}`;
+    let t = cacheGet(key);
+    if (!t) {
+      t = await fetchFixtureTeams(fixtureId);
+      if (t) cacheSet(key, t, TTL.FIXTURES);
+    }
+    if (!t || !t.kickoff) return res.status(404).json({ error: "Match not found" });
+    const leagueId = String(t.leagueId);
+    if (!LEAGUES_BY_ID[leagueId]) return res.status(404).json({ error: "We don't cover this competition" });
+    const date = formatDate(new Date(t.kickoff * 1000), tz);
+    const day = await buildLeagueDayAny(leagueId, date, tz);
+    const fixture = (day?.fixtures || []).find((f) => String(f.id) === fixtureId);
+    if (!fixture) return res.status(404).json({ error: "Match not found" });
+    res.set("Cache-Control", "public, s-maxage=120, stale-while-revalidate=600");
+    res.json({ league: day.league || LEAGUES_BY_ID[leagueId], season: day.season ?? t.season, date, fixture });
+  } catch (err) {
+    console.error(`[match] ${fixtureId}: ${err.message}`);
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
 router.get("/match/:fixtureId/centre", async (req, res) => {
   const fixtureId = String(req.params.fixtureId || "");
   if (!/^\d+$/.test(fixtureId)) return res.status(400).json({ error: "Bad fixture id" });

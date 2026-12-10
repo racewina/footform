@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { FootformLogo } from "./FootformLogo";
+import { NAV_SECTIONS, visibleItems, isItemActive } from "../nav";
+import { useFollows } from "../follows";
 
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
@@ -60,9 +62,16 @@ export default function Sidebar({ selectedId, onSelect, date, onDateChange, mobi
   const [leaguesOpen, setLeaguesOpen] = useState(false);
   const [openCountry, setOpenCountry] = useState(null);
 
-  // Some views are kept for local use only — hidden on the deployed site, shown
-  // when running on localhost (the dev box). Keeps the public sidebar focused.
-  const localOnly = typeof window !== "undefined" && /^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+  // Live-now badge (same cached query the fixtures view polls).
+  const { data: liveData } = useQuery({
+    queryKey: ["live"],
+    queryFn: async () => { const r = await fetch("/api/live"); return r.ok ? r.json() : { live: [] }; },
+    refetchInterval: 30000,
+    staleTime: 25000,
+  });
+  const liveCount = liveData?.live?.length || 0;
+  const { leagues: followedMap } = useFollows();
+  const followedLeagues = Object.values(followedMap);
 
   const leagues = data?.leagues || [];
 
@@ -149,333 +158,79 @@ export default function Sidebar({ selectedId, onSelect, date, onDateChange, mobi
         </button>
 
         <nav style={styles.nav}>
-          <button
-            style={{ ...styles.todayItem, justifyContent: "space-between" }}
-            onClick={() => setLeaguesOpen((v) => !v)}
-            aria-expanded={leaguesOpen}
-          >
-            <span style={styles.toggleLeft}>
-              <span style={styles.todayIcon}>🏆</span>
-              <span style={styles.itemName}>Leagues</span>
-            </span>
-            <span style={{ ...styles.chevron, transform: leaguesOpen ? "rotate(90deg)" : "none" }}>›</span>
-          </button>
+          {NAV_SECTIONS.map((section) => (
+            <div key={section.key} style={styles.section}>
+              <div style={styles.sectionLabel}>{section.label}</div>
+              {visibleItems(section).map((item) => (
+                <button
+                  key={item.id}
+                  style={{ ...styles.todayItem, ...(isItemActive(item, selectedId) ? styles.todayItemActive : {}) }}
+                  onClick={() => { onSelect(item.id); onClose?.(); }}
+                  aria-current={isItemActive(item, selectedId) ? "page" : undefined}
+                >
+                  <span style={styles.todayIcon}>{item.icon}</span>
+                  <span style={styles.itemName}>{item.label}</span>
+                  {item.id === "live" && liveCount > 0 && <span style={styles.liveCount}>{liveCount}</span>}
+                </button>
+              ))}
+              {section.key === "matches" && (
+                <>
+                  {followedLeagues.map((l) => (
+                    <button
+                      key={`f${l.id}`}
+                      style={{ ...styles.todayItem, ...(String(selectedId) === String(l.id) ? styles.todayItemActive : {}) }}
+                      onClick={() => { onSelect(String(l.id)); onClose?.(); }}
+                      title="A league you follow"
+                    >
+                      <span style={styles.todayIcon}>{l.flag || "⭐"}</span>
+                      <span style={styles.itemName}>{l.name}</span>
+                      <span style={styles.followMark} aria-label="Following">★</span>
+                    </button>
+                  ))}
+                <button
+                  style={{ ...styles.todayItem, justifyContent: "space-between" }}
+                  onClick={() => setLeaguesOpen((v) => !v)}
+                  aria-expanded={leaguesOpen}
+                >
+                  <span style={styles.toggleLeft}>
+                    <span style={styles.todayIcon}>🏆</span>
+                    <span style={styles.itemName}>Leagues</span>
+                  </span>
+                  <span style={{ ...styles.chevron, transform: leaguesOpen ? "rotate(90deg)" : "none" }}>›</span>
+                </button>
 
-          {leaguesOpen && (
-            <div style={styles.leaguesList}>
-              {/* Date selector — the counts (and the fixtures you open) follow it,
-                  so you can browse another day's events across every league. */}
-              <div style={styles.dateNav}>
-                <button style={styles.dateNavBtn} onClick={() => shiftDay(-1)} aria-label="Previous day">‹</button>
-                {/* Full date-picker: a transparent native date input overlays the
-                    label so a tap opens the calendar (works on iOS too). */}
-                <label style={styles.dateNavLabel} title="Pick a date">
-                  {prettyDate}{isToday && <span style={styles.dateNavToday}>Today</span>}
-                  <input
-                    type="date"
-                    value={dateStr}
-                    onChange={(e) => e.target.value && onDateChange?.(parseYmd(e.target.value))}
-                    onClick={(e) => { try { e.currentTarget.showPicker?.(); } catch {} }}
-                    style={styles.dateNavInput}
-                  />
-                </label>
-                <button style={styles.dateNavBtn} onClick={() => shiftDay(1)} aria-label="Next day">›</button>
-              </div>
-              {isLoading && <p style={styles.muted}>Loading leagues…</p>}
-              {isError && <p style={styles.error}>Couldn't load leagues</p>}
-              {topGroups.length > 0 && <div style={styles.groupLabel}>Top competitions</div>}
-              {topGroups.map(renderCountry)}
-              {countryGroups.length > 0 && <div style={styles.groupLabel}>All countries</div>}
-              {countryGroups.map(renderCountry)}
+                {leaguesOpen && (
+                  <div style={styles.leaguesList}>
+                    {/* Date selector — the counts (and the fixtures you open) follow it,
+                        so you can browse another day's events across every league. */}
+                    <div style={styles.dateNav}>
+                      <button style={styles.dateNavBtn} onClick={() => shiftDay(-1)} aria-label="Previous day">‹</button>
+                      {/* Full date-picker: a transparent native date input overlays the
+                          label so a tap opens the calendar (works on iOS too). */}
+                      <label style={styles.dateNavLabel} title="Pick a date">
+                        {prettyDate}{isToday && <span style={styles.dateNavToday}>Today</span>}
+                        <input
+                          type="date"
+                          value={dateStr}
+                          onChange={(e) => e.target.value && onDateChange?.(parseYmd(e.target.value))}
+                          onClick={(e) => { try { e.currentTarget.showPicker?.(); } catch {} }}
+                          style={styles.dateNavInput}
+                        />
+                      </label>
+                      <button style={styles.dateNavBtn} onClick={() => shiftDay(1)} aria-label="Next day">›</button>
+                    </div>
+                    {isLoading && <p style={styles.muted}>Loading leagues…</p>}
+                    {isError && <p style={styles.error}>Couldn't load leagues</p>}
+                    {topGroups.length > 0 && <div style={styles.groupLabel}>Top competitions</div>}
+                    {topGroups.map(renderCountry)}
+                    {countryGroups.length > 0 && <div style={styles.groupLabel}>All countries</div>}
+                    {countryGroups.map(renderCountry)}
+                  </div>
+                )}
+                </>
+              )}
             </div>
-          )}
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "today" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("today");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>📅</span>
-            <span style={styles.itemName}>Today's Matches</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "ask" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("ask");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>💬</span>
-            <span style={styles.itemName}>Ask FootForm</span>
-          </button>
-
-          {localOnly && (
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "results" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("results");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>📊</span>
-            <span style={styles.itemName}>Track Record</span>
-          </button>
-          )}
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "props-finder" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("props-finder");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>🔎</span>
-            <span style={styles.itemName}>Props Finder</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "event-gen" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("event-gen");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>⚡</span>
-            <span style={styles.itemName}>Event Generator</span>
-          </button>
-
-          {localOnly && (
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "corner-gen" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("corner-gen");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>⛳</span>
-            <span style={styles.itemName}>Corner Generator</span>
-          </button>
-          )}
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "odds-gen" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("odds-gen");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>🎰</span>
-            <span style={styles.itemName}>Odds Generator</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "safebets" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("safebets");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>🎯</span>
-            <span style={styles.itemName}>Safe Bets</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "europe-strongest" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("europe-strongest");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>🌍</span>
-            <span style={styles.itemName}>Europe Strongest Matches</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "euro-domestic" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("euro-domestic");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>🇪🇺</span>
-            <span style={styles.itemName}>Europe → Domestic</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "standouts" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("standouts");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>⭐</span>
-            <span style={styles.itemName}>Standout Teams</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "blend-bets" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("blend-bets");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>🔀</span>
-            <span style={styles.itemName}>Blend Bets</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "blend-england" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("blend-england");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>🏴󠁧󠁢󠁥󠁮󠁧󠁿</span>
-            <span style={styles.itemName}>England Blend Bets</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "blend-high" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("blend-high");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>🔥</span>
-            <span style={styles.itemName}>Blend Bets 10–50</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "blend-england-high" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("blend-england-high");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>🔥</span>
-            <span style={styles.itemName}>England Blend 10–50</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "team2plus-all" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("team2plus-all");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>⚽</span>
-            <span style={styles.itemName}>Team 2+ Goals</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "team2plus-eng" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("team2plus-eng");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>🏴󠁧󠁢󠁥󠁮󠁧󠁿</span>
-            <span style={styles.itemName}>England 2+ Goals</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "team2plus-scan" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("team2plus-scan");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>📊</span>
-            <span style={styles.itemName}>2+ Goals Scan</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "vip" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("vip");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>💎</span>
-            <span style={styles.itemName}>VIP Bet</span>
-          </button>
-
-          {localOnly && (
-          <button
-            style={{
-              ...styles.todayItem,
-              ...(String(selectedId) === "roi" ? styles.todayItemActive : {}),
-            }}
-            onClick={() => {
-              onSelect("roi");
-              onClose?.();
-            }}
-          >
-            <span style={styles.todayIcon}>💹</span>
-            <span style={styles.itemName}>ROI Tracker</span>
-          </button>
-          )}
-
+          ))}
         </nav>
 
         {/* Site-wide footer: trust pages (server-rendered) + responsible gambling.
@@ -514,11 +269,15 @@ const styles = {
   brand: { display: "flex", alignItems: "center", gap: 10, padding: "18px 20px", borderBottom: "1px solid var(--border)", width: "100%", textAlign: "left" },
   brandMark: { fontSize: 22 },
   brandName: { fontFamily: "var(--font-display)", fontWeight: 700, fontSize: 18, color: "var(--text)" },
-  nav: { padding: "12px 10px", display: "flex", flexDirection: "column", gap: 14 },
+  nav: { padding: "8px 10px 12px", display: "flex", flexDirection: "column", gap: 14 },
+  section: { display: "flex", flexDirection: "column", gap: 4 },
+  sectionLabel: { fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.8, color: "var(--text3)", padding: "6px 10px 2px" },
+  liveCount: { marginLeft: "auto", fontSize: 11, fontWeight: 700, color: "#fff", background: "var(--loss)", borderRadius: 10, padding: "1px 7px" },
+  followMark: { marginLeft: "auto", color: "var(--accent)", fontSize: 12 },
   todayItem: {
     display: "flex", alignItems: "center", gap: 10,
-    padding: "10px 10px", borderRadius: 8, color: "var(--text)", fontSize: 14, fontWeight: 600,
-    textAlign: "left", background: "var(--bg3)", border: "1px solid var(--border)",
+    padding: "8px 10px", borderRadius: 8, color: "var(--text)", fontSize: 14, fontWeight: 600,
+    textAlign: "left", background: "transparent", border: "1px solid transparent",
   },
   todayItemActive: { background: "var(--accent)", color: "#04121f", border: "1px solid var(--accent)" },
   todayIcon: { fontSize: 16 },

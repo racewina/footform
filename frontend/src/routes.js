@@ -8,6 +8,7 @@
 
 export const VIEW_PATHS = {
   today: "/",
+  live: "/live",
   ask: "/ask",
   results: "/track-record",
   safebets: "/safe-bets",
@@ -37,7 +38,13 @@ const isLeague = (view) => /^\d+$/.test(String(view));
 const ymd = (d) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
+// A single match page is the view "match-<fixtureId>", at /match/<fixtureId>.
+export const matchView = (id) => `match-${id}`;
+export const matchIdOf = (view) => (/^match-(\d+)$/.exec(String(view)) || [])[1] || null;
+
 export function pathFor(view, date, match) {
+  const mid = matchIdOf(view);
+  if (mid) return `/match/${mid}`;
   const base = VIEW_PATHS[view] ?? (isLeague(view) ? `/matches/${view}` : "/");
   const q = new URLSearchParams();
   if (date && (DATED_VIEWS.has(view) || isLeague(view)) && ymd(date) !== ymd(new Date())) q.set("date", ymd(date));
@@ -54,6 +61,8 @@ export function parseLocation(loc = window.location) {
   let view = PATH_TO_VIEW[path] || null;
   const m = /^\/matches\/(\d+)$/.exec(path);
   if (m) view = m[1];
+  const mm = /^\/match\/(\d+)$/.exec(path);
+  if (mm) view = matchView(mm[1]);
   const legacy = q.get("league");
   if (legacy && (path === "/" || !view)) view = legacy;
 

@@ -94,6 +94,14 @@
       "destination": "/index.html"
     },
     {
+      "source": "/match/:id",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/live",
+      "destination": "/index.html"
+    },
+    {
       "source": "/2plus-scan",
       "destination": "/index.html"
     },

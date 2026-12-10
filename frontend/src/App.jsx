@@ -2,7 +2,10 @@ import { useState, useEffect, useRef } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Analytics } from "@vercel/analytics/react";
 import Sidebar from "./components/Sidebar";
-import FixturesPage from "./pages/FixturesPage";
+import FixturesPage, { MatchPage } from "./pages/FixturesPage";
+import BottomNav from "./components/BottomNav";
+import FirstVisitGuide from "./components/FirstVisitGuide";
+import { useQuery } from "@tanstack/react-query";
 import AskPage from "./pages/AskPage";
 import ResultsPage from "./pages/ResultsPage";
 import SafeBetsPage from "./pages/SafeBetsPage";
@@ -17,7 +20,8 @@ import BlendBetsPage from "./pages/BlendBetsPage";
 import ToolGate from "./components/ToolGate";
 import RoiPage from "./pages/RoiPage";
 import PullToRefresh from "./components/PullToRefresh";
-import { pathFor, parseLocation } from "./routes";
+import { pathFor, parseLocation, matchView, matchIdOf } from "./routes";
+import { BLEND_VIEWS, TWOPLUS_VIEWS } from "./nav";
 import "./index.css";
 
 const queryClient = new QueryClient({
@@ -54,6 +58,14 @@ export default function App() {
   // link (from a shared /predict page or an SEO page). Cleared on any manual nav.
   const [focusMatch, setFocusMatch] = useState(initialLocation.match);
 
+  const { data: liveData } = useQuery({
+    queryKey: ["live"],
+    queryFn: async () => { const r = await fetch("/api/live"); return r.ok ? r.json() : { live: [] }; },
+    refetchInterval: 30000,
+    staleTime: 25000,
+  }, queryClient);
+  const liveCount = liveData?.live?.length || 0;
+
   const navigate = (id) => {
     if (String(id) === String(selectedLeague)) return;
     setNavStack((s) => [...s, selectedLeague]);
@@ -81,6 +93,22 @@ export default function App() {
       window.history.pushState({ ff: true }, "", pathFor(String(leagueId), kickoff ? new Date(kickoff * 1000) : viewDate, matchId));
     }
     setFocusMatch(matchId ? String(matchId) : null);
+  };
+
+  // The match page (/match/<id>). Opened from a card it renders straight away
+  // from the card's own data (kept here by id); opened from a link it loads.
+  const matchCache = useRef(new Map());
+  const openMatch = (fixture, league, season) => {
+    if (!fixture?.id) return;
+    matchCache.current.set(String(fixture.id), { fixture, league, season });
+    navigate(matchView(fixture.id));
+  };
+
+  // Switch between variants of one merged page (Blend Bets scope/odds band,
+  // Team 2+ Goals scope) — like a filter, so it doesn't add a Back step.
+  const switchView = (id) => {
+    setSelectedLeague(id);
+    setFocusMatch(null);
   };
 
   // Keep the address bar in step with what's on screen (view, date, focused
@@ -129,7 +157,7 @@ export default function App() {
           mobileOpen={mobileMenuOpen}
           onClose={() => setMobileMenuOpen(false)}
         />
-        <main style={styles.main}>
+        <main className="app-main" style={styles.main}>
           <header style={styles.header}>
             {navStack.length > 0 && (
               <button style={styles.backBtn} onClick={goBack} aria-label="Go back">
@@ -139,10 +167,20 @@ export default function App() {
             <button className="app-menu-btn" style={styles.menuBtn} onClick={() => setMobileMenuOpen(true)} aria-label="Open menu">
               ☰
             </button>
-            <LeaguePill leagueId={selectedLeague} />
+            <LeaguePill leagueId={matchIdOf(selectedLeague) ? "match" : selectedLeague} />
           </header>
           <PullToRefresh onRefresh={handleRefresh}>
-          {selectedLeague === "results"
+          {BLEND_VIEWS.includes(selectedLeague) && <BlendVariants view={selectedLeague} onSwitch={switchView} />}
+          {TWOPLUS_VIEWS.includes(selectedLeague) && <TwoPlusVariants view={selectedLeague} onSwitch={switchView} />}
+          {matchIdOf(selectedLeague)
+            ? <MatchPage
+                matchId={matchIdOf(selectedLeague)}
+                initial={matchCache.current.get(matchIdOf(selectedLeague))}
+                onOpenLeague={(leagueId, kickoff) => openFixture(leagueId, kickoff, matchIdOf(selectedLeague))}
+              />
+            : selectedLeague === "live"
+            ? <FixturesPage key="live" leagueId="today" date={startOfToday()} onDateChange={setViewDate} onOpenMatch={openMatch} liveView />
+            : selectedLeague === "results"
             ? <ResultsPage />
             : selectedLeague === "ask"
               ? <AskPage />
@@ -177,12 +215,14 @@ export default function App() {
               : selectedLeague === "safebets"
                 ? <SafeBetsPage onOpenFixture={openFixture} />
                   : selectedLeague
-                    ? <FixturesPage leagueId={selectedLeague} date={viewDate} onDateChange={setViewDate} focusMatchId={focusMatch} />
+                    ? <FixturesPage leagueId={selectedLeague} date={viewDate} onDateChange={setViewDate} focusMatchId={focusMatch} onOpenMatch={openMatch} />
                     : <NoLeaguePrompt />
           }
           </PullToRefresh>
         </main>
       </div>
+      <BottomNav view={selectedLeague} onSelect={navigate} onMore={() => setMobileMenuOpen(true)} liveCount={liveCount} />
+      <FirstVisitGuide />
       <Analytics />
     </QueryClientProvider>
   );
@@ -190,6 +230,8 @@ export default function App() {
 
 const LEAGUE_NAMES = {
   "today": { name: "Today's Matches", flag: "📅" },
+  "live": { name: "Live now", flag: "🔴" },
+  "match": { name: "Match", flag: "⚽" },
   "ask": { name: "Ask FootForm", flag: "💬" },
   "results": { name: "Track Record", flag: "📊" },
   "safebets": { name: "Safe Bets", flag: "🎯" },
@@ -201,13 +243,13 @@ const LEAGUE_NAMES = {
   "europe-strongest": { name: "Europe Strongest Matches", flag: "🌍" },
   "euro-domestic": { name: "Europe → Domestic", flag: "🇪🇺" },
   "standouts": { name: "Standout Teams", flag: "⭐" },
-  "team2plus-scan": { name: "2+ Goals Scan", flag: "📊" },
+  "team2plus-scan": { name: "Team 2+ Goals", flag: "⚽" },
   "team2plus-all": { name: "Team 2+ Goals", flag: "⚽" },
-  "team2plus-eng": { name: "England 2+ Goals", flag: "🏴󠁧󠁢󠁥󠁮󠁧󠁿" },
+  "team2plus-eng": { name: "Team 2+ Goals", flag: "⚽" },
   "blend-bets": { name: "Blend Bets", flag: "🔀" },
-  "blend-high": { name: "Blend Bets 10–50", flag: "🔀" },
-  "blend-england": { name: "England Blend Bets", flag: "🏴󠁧󠁢󠁥󠁮󠁧󠁿" },
-  "blend-england-high": { name: "England Blend 10–50", flag: "🏴󠁧󠁢󠁥󠁮󠁧󠁿" },
+  "blend-high": { name: "Blend Bets", flag: "🔀" },
+  "blend-england": { name: "Blend Bets", flag: "🔀" },
+  "blend-england-high": { name: "Blend Bets", flag: "🔀" },
   "roi": { name: "ROI Tracker", flag: "💹" },
   "39": { name: "Premier League", flag: "🏴󠁧󠁢󠁥󠁮󠁧󠁿" },
   "40": { name: "Championship", flag: "🏴󠁧󠁢󠁥󠁮󠁧󠁿" },
@@ -339,6 +381,45 @@ const LEAGUE_NAMES = {
   "667": { name: "Club Friendlies", flag: "🤝" },
 };
 
+const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; };
+
+// Segmented control shared by the merged pages.
+function Seg({ label, options, value, onChange }) {
+  return (
+    <div style={styles.segRow}>
+      <span style={styles.segLabel}>{label}</span>
+      <div style={styles.seg} role="tablist" aria-label={label}>
+        {options.map(([k, text]) => (
+          <button key={k} role="tab" aria-selected={value === k} style={{ ...styles.segBtn, ...(value === k ? styles.segBtnOn : {}) }} onClick={() => onChange(k)}>
+            {text}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// Blend Bets: scope (all leagues / England) × odds band (standard / 10–50),
+// each combination still its own view + URL.
+const BLEND_ID = { "all|std": "blend-bets", "eng|std": "blend-england", "all|high": "blend-high", "eng|high": "blend-england-high" };
+function BlendVariants({ view, onSwitch }) {
+  const scope = view.includes("england") ? "eng" : "all";
+  const band = view.includes("high") ? "high" : "std";
+  return (
+    <div style={styles.variants}>
+      <Seg label="Leagues" value={scope} onChange={(k) => onSwitch(BLEND_ID[`${k}|${band}`])} options={[["all", "All"], ["eng", "England"]]} />
+      <Seg label="Odds" value={band} onChange={(k) => onSwitch(BLEND_ID[`${scope}|${k}`])} options={[["std", "Standard"], ["high", "10–50"]]} />
+    </div>
+  );
+}
+function TwoPlusVariants({ view, onSwitch }) {
+  return (
+    <div style={styles.variants}>
+      <Seg label="Show" value={view} onChange={onSwitch} options={[["team2plus-all", "All leagues"], ["team2plus-eng", "England"], ["team2plus-scan", "League scan"]]} />
+    </div>
+  );
+}
+
 function LeaguePill({ leagueId }) {
   const l = LEAGUE_NAMES[leagueId];
   if (!l) return null;
@@ -366,6 +447,12 @@ const styles = {
   backBtn: { fontSize: 24, lineHeight: 1, color: "var(--text2)", background: "var(--bg3)", border: "1px solid var(--border)", borderRadius: 8, padding: "2px 12px", flexShrink: 0, cursor: "pointer" },
   leaguePill: { display: "flex", alignItems: "center", gap: 8 },
   leaguePillName: { fontFamily: "var(--font-display)", fontWeight: 600, fontSize: 16, color: "var(--text)" },
+  variants: { display: "flex", flexWrap: "wrap", gap: "8px 18px", padding: "10px 24px", borderBottom: "1px solid var(--border)", background: "var(--bg2)", flexShrink: 0 },
+  segRow: { display: "flex", alignItems: "center", gap: 8 },
+  segLabel: { fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.6, color: "var(--text3)" },
+  seg: { display: "flex", background: "var(--bg3)", border: "1px solid var(--border)", borderRadius: 8, padding: 2 },
+  segBtn: { fontSize: 12.5, fontWeight: 600, color: "var(--text2)", padding: "5px 11px", borderRadius: 6 },
+  segBtnOn: { background: "var(--accent)", color: "#04121f" },
   noLeague: { flex: 1, display: "flex", alignItems: "center", justifyContent: "center" },
   noLeagueText: { color: "var(--text3)", fontSize: 15 },
 };
