@@ -294,7 +294,7 @@ async function getTeamLastStartXI(teamId) {
 // change, so this is cached aggressively and reused across every team that
 // played in the fixture and across days.
 async function getFixtureStats(fixtureId) {
-  const all = await getFixtureTeamStats(fixtureId);
+  const all = await getFixtureTeamStats(fixtureId).catch(() => null);
   if (!all) return null;
   const out = {};
   for (const [id, v] of Object.entries(all)) out[id] = v.corners;
@@ -308,7 +308,8 @@ async function getFixtureTeamStats(fixtureId) {
   const cacheKey = `fx-tstats:${fixtureId}`;
   const hit = await sharedGet(cacheKey, TTL.LEAGUES).catch(() => null); // memory → shared store
   if (hit) return hit.v;
-  const stats = await fetchFixtureTeamStats(fixtureId).catch(() => null);
+  // A failed call throws (never cached); only a real "no stats" answer is remembered.
+  const stats = await fetchFixtureTeamStats(fixtureId);
   const v = stats && Object.keys(stats).length ? stats : null;
   if (v) sharedSet(cacheKey, { v }, 7 * 24 * 3600);
   else cacheSet(cacheKey, { v: null }, 3600); // "no stats yet" — retried after an hour
@@ -2585,7 +2586,8 @@ async function buildFoulsCentre(fixtureId) {
   // A few spare matches per side, since some (cup ties abroad, friendlies) have no stats.
   const lists = { home: before(homeEv).slice(0, FOUL_SAMPLE + 4), away: before(awayEv).slice(0, FOUL_SAMPLE + 4), h2h: before(h2hEv).slice(0, 10) };
   const ids = [...new Set(Object.values(lists).flat().map((e) => e.id))];
-  const stats = new Map((await mapLimit(ids, 8, async (id) => [id, await getFixtureTeamStats(id)])));
+  let failed = 0;
+  const stats = new Map((await mapLimit(ids, 4, async (id) => [id, await getFixtureTeamStats(id).catch(() => { failed++; return null; })])));
 
   const row = (e) => {
     const st = stats.get(e.id) || {};
@@ -2640,16 +2642,18 @@ async function buildFoulsCentre(fixtureId) {
       rates: { home: hr, away: ar },
     };
   }
-  return { ...base, available: true, matches: rows, prediction };
+  // incomplete → served but not stored, so the next visit retries the failed calls.
+  return { ...base, available: true, matches: rows, prediction, incomplete: failed > 0 };
 }
 
 router.get("/match/:fixtureId/fouls", async (req, res) => {
   const fixtureId = String(req.params.fixtureId || "");
   if (!/^\d+$/.test(fixtureId)) return res.status(400).json({ error: "Bad fixture id" });
   try {
-    const out = await swrGet(`fouls:v1:${fixtureId}`, {
+    const out = await swrGet(`fouls:v2:${fixtureId}`, {
       build: () => buildFoulsCentre(fixtureId),
       limitMs: 12 * 3600 * 1000, allowStale: true, keepS: 3 * 24 * 3600, memS: 3600,
+      save: (v) => !v.incomplete,
     });
     if (!out) return res.status(404).json({ error: "Match not found" });
     res.json(out);
