@@ -11,6 +11,7 @@ import {
   fetchFixtureTeams,
   fetchTeamSquadByMinutes,
   fetchFixtureStats,
+  fetchFixtureTeamStats,
   fetchFixtureOdds,
   fetchFixtureInjuries,
   fetchLiveFixtures,
@@ -293,13 +294,25 @@ async function getTeamLastStartXI(teamId) {
 // change, so this is cached aggressively and reused across every team that
 // played in the fixture and across days.
 async function getFixtureStats(fixtureId) {
-  const cacheKey = `fx-stats:${fixtureId}`;
-  const cached = cacheGet(cacheKey);
-  if (cached !== undefined) return cached;
+  const all = await getFixtureTeamStats(fixtureId);
+  if (!all) return null;
+  const out = {};
+  for (const [id, v] of Object.entries(all)) out[id] = v.corners;
+  return out;
+}
 
-  const stats = await fetchFixtureStats(fixtureId).catch(() => null);
-  cacheSet(cacheKey, stats || null, TTL.LEAGUES);
-  return stats;
+// Full per-team stats (corners, fouls, cards) for one finished fixture — one API
+// call serves both the corner and the foul models. Finished-match stats never
+// change, so they're kept in the shared runtime cache for a week.
+async function getFixtureTeamStats(fixtureId) {
+  const cacheKey = `fx-tstats:${fixtureId}`;
+  const hit = await sharedGet(cacheKey, TTL.LEAGUES).catch(() => null); // memory → shared store
+  if (hit) return hit.v;
+  const stats = await fetchFixtureTeamStats(fixtureId).catch(() => null);
+  const v = stats && Object.keys(stats).length ? stats : null;
+  if (v) sharedSet(cacheKey, { v }, 7 * 24 * 3600);
+  else cacheSet(cacheKey, { v: null }, 3600); // "no stats yet" — retried after an hour
+  return v;
 }
 
 // A team's recent corners-for / corners-against averages, built from the corner
@@ -2516,6 +2529,133 @@ router.get("/match/:fixtureId/corners", async (req, res) => {
   } catch (err) {
     console.error(`[corners] ${err.message}`);
     res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// ---- Fouls ------------------------------------------------------------------------
+// Team fouls for one fixture: each side's recent matches and the head-to-head with
+// both teams' foul counts, plus a projection for this match. Only for the top-5
+// European leagues and the UEFA club competitions — that's where bookmakers price
+// team fouls and where the statistics feed is reliably filled in.
+const FOULS_LEAGUES = new Set(["39", "140", "135", "78", "61", "2", "3", "848"]);
+const FOUL_SAMPLE = 10;
+
+// P(X > line) for X ~ Poisson(lambda), line = k + 0.5.
+function poissonOver(lambda, line) {
+  const k = Math.floor(line);
+  let term = Math.exp(-lambda), cdf = term;
+  for (let i = 1; i <= k; i++) { term *= lambda / i; cdf += term; }
+  return Math.max(0, Math.min(1, 1 - cdf));
+}
+
+// Run async jobs with at most `n` in flight.
+async function mapLimit(items, n, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); }
+  }));
+  return out;
+}
+
+async function buildFoulsCentre(fixtureId) {
+  const fx = await fetchFixtureTeams(fixtureId);
+  if (!fx?.home?.id || !fx?.away?.id) return null;
+  const leagueId = fx.leagueId != null ? String(fx.leagueId) : null;
+  const homeId = fx.home.id, awayId = fx.away.id;
+  const base = {
+    fixtureId: Number(fixtureId),
+    league: leagueId ? { id: leagueId, name: fx.leagueName } : null,
+    home: { id: homeId, name: fx.home.name, logo: teamLogoUrl(homeId) },
+    away: { id: awayId, name: fx.away.name, logo: teamLogoUrl(awayId) },
+  };
+  if (!FOULS_LEAGUES.has(leagueId)) return { ...base, available: false, reason: "Team fouls are covered for the top-5 European leagues and UEFA competitions only." };
+
+  const kickoff = fx.kickoff || Math.floor(Date.now() / 1000);
+  const [homeEv, awayEv, h2hEv] = await Promise.all([
+    getTeamEvents(homeId).catch(() => []),
+    getTeamEvents(awayId).catch(() => []),
+    swrGet(`h2h:${Math.min(homeId, awayId)}-${Math.max(homeId, awayId)}`, {
+      build: async () => ({ events: await fetchHeadToHeadEvents(homeId, awayId, 10) }),
+      limitMs: 24 * 3600 * 1000, allowStale: true, keepS: 3 * 24 * 3600, memS: 3600,
+    }).then((v) => v?.events || []).catch(() => []),
+  ]);
+  const before = (list) => list.filter((e) => e.id !== Number(fixtureId) && e.startTimestamp && e.startTimestamp < kickoff && isFinishedScored(e))
+    .sort((a, b) => b.startTimestamp - a.startTimestamp);
+  // A few spare matches per side, since some (cup ties abroad, friendlies) have no stats.
+  const lists = { home: before(homeEv).slice(0, FOUL_SAMPLE + 4), away: before(awayEv).slice(0, FOUL_SAMPLE + 4), h2h: before(h2hEv).slice(0, 10) };
+  const ids = [...new Set(Object.values(lists).flat().map((e) => e.id))];
+  const stats = new Map((await mapLimit(ids, 8, async (id) => [id, await getFixtureTeamStats(id)])));
+
+  const row = (e) => {
+    const st = stats.get(e.id) || {};
+    const h = st[e.homeTeam?.id] || {}, a = st[e.awayTeam?.id] || {};
+    return {
+      id: e.id, ts: e.startTimestamp, leagueId: e.leagueId != null ? String(e.leagueId) : null,
+      leagueName: e.leagueName || LEAGUES_BY_ID[String(e.leagueId)]?.name || null,
+      home: { id: e.homeTeam?.id, name: e.homeTeam?.name, logo: teamLogoUrl(e.homeTeam?.id), fouls: h.fouls ?? null, yellow: h.yellow ?? null },
+      away: { id: e.awayTeam?.id, name: e.awayTeam?.name, logo: teamLogoUrl(e.awayTeam?.id), fouls: a.fouls ?? null, yellow: a.yellow ?? null },
+      hs: e.homeScore?.current ?? null, as: e.awayScore?.current ?? null,
+    };
+  };
+  const rows = {
+    home: lists.home.map(row).filter((r) => r.home.fouls != null && r.away.fouls != null).slice(0, FOUL_SAMPLE),
+    away: lists.away.map(row).filter((r) => r.home.fouls != null && r.away.fouls != null).slice(0, FOUL_SAMPLE),
+    h2h: lists.h2h.map(row).filter((r) => r.home.fouls != null && r.away.fouls != null),
+  };
+
+  // Each side's averages over its recent matches: fouls it committed, and fouls
+  // its opponents committed against it (fouls it "draws").
+  const rates = (list, teamId) => {
+    if (!list.length) return null;
+    let c = 0, d = 0;
+    for (const r of list) {
+      const mine = r.home.id === teamId ? r.home : r.away, theirs = r.home.id === teamId ? r.away : r.home;
+      c += mine.fouls; d += theirs.fouls;
+    }
+    return { games: list.length, committed: c / list.length, drawn: d / list.length };
+  };
+  const hr = rates(rows.home, homeId), ar = rates(rows.away, awayId);
+  // Backtest (1,395 matches this season): projections need 5+ recent matches with
+  // stats per side to be reliable — below that, show the matches but no projection.
+  let prediction = null;
+  if (hr && ar && hr.games >= 5 && ar.games >= 5) {
+    // Home fouls = halfway between what the home side usually commits and what the
+    // away side usually draws; the same the other way round.
+    const lh = (hr.committed + ar.drawn) / 2, la = (ar.committed + hr.drawn) / 2, lt = lh + la;
+    const teamLines = (l) => { const c = Math.round(l); return [c - 1.5, c - 0.5, c + 0.5, c + 1.5].filter((x) => x > 0); };
+    const totalLines = (() => { const c = Math.round(lt); return [c - 3.5, c - 1.5, c + 0.5, c + 2.5]; })();
+    // How often the line was cleared in each side's recent matches (match totals for
+    // the combined lines, the team's own fouls for team lines).
+    const cleared = (list, f, line) => list.filter((r) => f(r) > line).length;
+    const own = (teamId) => (r) => (r.home.id === teamId ? r.home.fouls : r.away.fouls);
+    const tot = (r) => r.home.fouls + r.away.fouls;
+    prediction = {
+      home: { expected: +lh.toFixed(1), lines: teamLines(lh).map((line) => ({ line, over: Math.round(100 * poissonOver(lh, line)), recent: cleared(rows.home, own(homeId), line), of: rows.home.length })) },
+      away: { expected: +la.toFixed(1), lines: teamLines(la).map((line) => ({ line, over: Math.round(100 * poissonOver(la, line)), recent: cleared(rows.away, own(awayId), line), of: rows.away.length })) },
+      total: {
+        expected: +lt.toFixed(1),
+        lines: totalLines.map((line) => ({ line, over: Math.round(100 * poissonOver(lt, line)), homeRecent: cleared(rows.home, tot, line), homeOf: rows.home.length, awayRecent: cleared(rows.away, tot, line), awayOf: rows.away.length })),
+      },
+      rates: { home: hr, away: ar },
+    };
+  }
+  return { ...base, available: true, matches: rows, prediction };
+}
+
+router.get("/match/:fixtureId/fouls", async (req, res) => {
+  const fixtureId = String(req.params.fixtureId || "");
+  if (!/^\d+$/.test(fixtureId)) return res.status(400).json({ error: "Bad fixture id" });
+  try {
+    const out = await swrGet(`fouls:v1:${fixtureId}`, {
+      build: () => buildFoulsCentre(fixtureId),
+      limitMs: 12 * 3600 * 1000, allowStale: true, keepS: 3 * 24 * 3600, memS: 3600,
+    });
+    if (!out) return res.status(404).json({ error: "Match not found" });
+    res.json(out);
+  } catch (err) {
+    console.error(`[fouls] ${fixtureId}: ${err.message}`);
+    res.status(500).json({ error: err.message });
   }
 });
 

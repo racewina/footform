@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import MatchCentre from "../components/MatchCentre.jsx";
 import { useFollows } from "../follows";
+import FoulsCentre, { FOULS_LEAGUE_IDS } from "../components/FoulsCentre.jsx";
 
 function ymd(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -1148,6 +1149,7 @@ const MATCH_TABS = [
   { key: "centre", label: "Match Centre" },
   { key: "players", label: "Players" },
   { key: "corners", label: "Corners" },
+  { key: "fouls", label: "Fouls" },
 ];
 
 async function fetchMatch(id) {
@@ -1202,8 +1204,10 @@ export function MatchPage({ matchId, initial, onOpenLeague }) {
   const hasTeams = !!(fixture.id && fixture.homeTeam?.id && fixture.awayTeam?.id);
   const canPlayers = Number.isFinite(propsSeason) && !!fixture.id && !league?.noProps && !fixture.predictionPending;
   const canCorners = hasTeams && !fixture.predictionPending;
+  // Team fouls: top-5 European leagues + UEFA club competitions only.
+  const canFouls = hasTeams && FOULS_LEAGUE_IDS.has(String(league?.id));
   const tabs = MATCH_TABS.filter((t) =>
-    t.key === "prediction" ? true : t.key === "centre" ? hasTeams : t.key === "players" ? canPlayers : canCorners);
+    t.key === "prediction" ? true : t.key === "centre" ? hasTeams : t.key === "players" ? canPlayers : t.key === "fouls" ? canFouls : canCorners);
 
   const teamCol = (team, side) => (
     <div style={styles.mpTeam}>
@@ -1292,6 +1296,7 @@ export function MatchPage({ matchId, initial, onOpenLeague }) {
           <div style={styles.card}><PlayerPropsSection fixtureId={fixture.id} propsSeason={propsSeason} isWorldCup={isWorldCup} /></div>
         )}
         {tab === "corners" && canCorners && <div style={styles.card}><CornersSection fixture={fixture} /></div>}
+        {tab === "fouls" && canFouls && <FoulsCentre fixture={fixture} />}
 
         {showAnalysis && p?.markets && (
           <AnalysisModal fixture={fixture} league={league} prediction={p} onClose={() => setShowAnalysis(false)} />

@@ -317,6 +317,25 @@ export async function fetchFixtureLineups(fixtureId) {
   }));
 }
 
+// Per-team match statistics for one finished fixture: corners, fouls committed,
+// yellow / red cards. Full-match totals only (no halves). Lower leagues often have
+// no statistics at all — then every value is null. Returns { [teamId]: {...} }.
+export async function fetchFixtureTeamStats(fixtureId) {
+  const json = await request(`/fixtures/statistics?fixture=${fixtureId}`);
+  const list = Array.isArray(json?.response) ? json.response : [];
+  const num = (side, type) => {
+    const row = (side.statistics || []).find((s) => s.type === type);
+    return row && row.value != null && row.value !== "" ? Number(row.value) : null;
+  };
+  const out = {};
+  for (const side of list) {
+    const teamId = side.team?.id;
+    if (!teamId) continue;
+    out[teamId] = { corners: num(side, "Corner Kicks"), fouls: num(side, "Fouls"), yellow: num(side, "Yellow Cards"), red: num(side, "Red Cards") };
+  }
+  return out;
+}
+
 // Per-team corner counts for one finished fixture, read from the match
 // statistics feed. API-Football only reports a FULL-MATCH total (there is no
 // per-half breakdown anywhere in the API), and coverage is patchy for lower-
